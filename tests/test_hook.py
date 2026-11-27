@@ -3,6 +3,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -27,7 +28,7 @@ class HookSmoke(unittest.TestCase):
             [
                 "/usr/bin/xcrun", "clang", "-arch", "arm64", "-arch", "x86_64",
                 "-mmacosx-version-min=10.15", "-fobjc-arc", str(HOOK_SOURCE),
-                "-framework", "Foundation", "-o", str(cls.hook),
+                "-framework", "Foundation", "-lsqlite3", "-o", str(cls.hook),
             ],
             check=True,
         )
@@ -57,25 +58,157 @@ class HookSmoke(unittest.TestCase):
     def state(self):
         return json.loads((self.state_dir / f"{THREAD}.json").read_text())
 
-    def test_permission_fallback_is_private_and_cleared_only_when_unambiguous(self):
+    def reviewer_fixture(self, reviewer="auto_review", transcript_turn=TURN, offset=0):
+        codex_home = self.home / ".codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        transcript = self.home / "transcript.jsonl"
+        previous = [
+            {"type": "session_meta", "padding": "x" * 900},
+            {"type": "event_msg", "payload": {"turn_id": "previous-turn"}},
+        ]
+        prefix = "".join(json.dumps(record) + "\n" for record in previous).encode()
+        current = {"type": "turn_context", "payload": {"turn_id": transcript_turn,
+                   "approvals_reviewer": reviewer}}
+        transcript.write_bytes(prefix + (json.dumps(current) + "\n").encode())
+        with sqlite3.connect(codex_home / "thread_history_1.sqlite") as db:
+            db.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_byte_offset INTEGER)")
+            db.execute("INSERT INTO thread_turns VALUES (?, ?, ?)", (THREAD, TURN, offset))
+        return transcript
+
+    def reviewer_event(self, name, transcript, tool_name="Bash", **fields):
+        self.event(name, tool_name=tool_name, transcript_path=str(transcript), **fields)
+
+    def test_bash_permission_hash_is_private_and_matches_tool_result(self):
         self.event("UserPromptSubmit", prompt="private prompt marker")
         self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "private command marker"})
         first = self.state()
         self.assertEqual(first["turn"], TURN)
+        self.assertEqual(first["schemaVersion"], 2)
         self.assertEqual(len(first["permissions"]), 1)
+        self.assertTrue(first["permissions"][0].startswith("sha256:"))
         stored = (self.state_dir / f"{THREAD}.json").read_text()
         self.assertNotIn("private prompt marker", stored)
         self.assertNotIn("private command marker", stored)
 
-        self.event("PostToolUse", tool_name="Bash", tool_use_id="call-one")
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "private command marker"})
         self.assertEqual(self.state()["permissions"], [])
         self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "first private command"})
 
         self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "another private command"})
-        self.event("PostToolUse", tool_name="Bash", tool_use_id="call-one")
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "unrelated command"})
         self.assertEqual(len(self.state()["permissions"]), 2)
         self.event("Stop")
         self.assertEqual(self.state()["permissions"], [])
+
+    def test_distinct_and_identical_idless_calls_clear_as_a_multiset(self):
+        self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "first"})
+        self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "second"})
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "second"})
+        self.assertEqual(len(self.state()["permissions"]), 1)
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "first"})
+        self.assertEqual(self.state()["permissions"], [])
+
+        self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "same"})
+        self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "same"})
+        self.assertEqual(len(self.state()["permissions"]), 2)
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "same"})
+        self.assertEqual(len(self.state()["permissions"]), 1)
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "same"})
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_post_with_id_matches_idless_permission_by_input_hash(self):
+        self.event("PermissionRequest", tool_name="Bash", tool_input={"command": "id paired command"})
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="call-id", tool_input={"command": "id paired command"})
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_apply_patch_ignores_changing_description(self):
+        self.event("PermissionRequest", tool_name="apply_patch", tool_input={
+            "command": "*** Begin Patch\n*** End Patch", "description": "waiting for approval",
+        })
+        self.event("PostToolUse", tool_name="apply_patch", tool_input={
+            "command": "*** Begin Patch\n*** End Patch", "description": "patch applied",
+        })
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_requests_without_id_or_stable_input_are_not_marked(self):
+        self.event("PermissionRequest", tool_name="Bash", tool_input={"description": "no command"})
+        self.event("PermissionRequest", tool_name="Other", tool_input={})
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_confirmed_auto_review_suppresses_only_handled_permission_markers(self):
+        transcript = self.reviewer_fixture()
+        self.event("PreToolUse", tool_name="request_user_input", tool_use_id="question-id",
+                   tool_input={"questions": ["question"]})
+        self.reviewer_event("PermissionRequest", transcript, tool_name="OtherTool",
+                            tool_input={"arg": "pending human marker"})
+        self.reviewer_event("PermissionRequest", transcript, tool_name="Bash",
+                            tool_input={"command": "auto reviewed command"})
+        state = self.state()
+        self.assertEqual(len(state["permissions"]), 1)
+        self.assertEqual(state["questions"], ["id:question-id"])
+        stored = json.dumps(state)
+        self.assertNotIn("pending human marker", stored)
+        self.assertNotIn("auto reviewed command", stored)
+
+    def test_user_review_keeps_permission_visible(self):
+        transcript = self.reviewer_fixture(reviewer="user")
+        self.reviewer_event("PermissionRequest", transcript, tool_name="Bash",
+                            tool_input={"command": "human approval"})
+        self.assertEqual(len(self.state()["permissions"]), 1)
+
+    def test_wrong_turn_and_missing_review_data_keep_compatibility_marker(self):
+        transcript = self.reviewer_fixture(transcript_turn="different-turn")
+        self.reviewer_event("PermissionRequest", transcript, tool_name="Bash",
+                            tool_input={"command": "wrong turn"})
+        self.assertEqual(len(self.state()["permissions"]), 1)
+
+        self.home_tmp.cleanup()
+        self.home_tmp = tempfile.TemporaryDirectory(prefix="codexpock-home-")
+        self.home = Path(self.home_tmp.name)
+        self.state_dir = self.home / "Library" / "Application Support" / "CodexPock" / "requests"
+        self.event("PermissionRequest", tool_name="Bash", transcript_path=str(self.home / "missing.jsonl"),
+                   tool_input={"command": "unknown reviewer"})
+        self.assertEqual(len(self.state()["permissions"]), 1)
+
+    def test_post_clears_permission_and_question_for_same_call(self):
+        tool_input = {"questions": ["private question"]}
+        self.event("PermissionRequest", tool_name="request_user_input", tool_input=tool_input)
+        self.event("PreToolUse", tool_name="request_user_input", tool_input=tool_input)
+        self.assertEqual(len(self.state()["permissions"]), 1)
+        self.assertEqual(len(self.state()["questions"]), 1)
+        self.event("PostToolUse", tool_name="request_user_input", tool_input=tool_input)
+        self.assertEqual(self.state()["permissions"], [])
+        self.assertEqual(self.state()["questions"], [])
+
+    def test_old_random_fallback_state_is_discarded_on_migration(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / f"{THREAD}.json").write_text(json.dumps({
+            "turn": TURN,
+            "permissions": ["fallback:Bash:old-random-marker"],
+            "questions": [],
+            "updatedAt": 1,
+        }))
+        self.event("PostToolUse", tool_name="Bash", tool_input={"command": "not the old call"})
+        state = self.state()
+        self.assertEqual(state["schemaVersion"], 2)
+        self.assertEqual(state["permissions"], [])
+
+    def test_migration_keeps_correlated_ids_and_clears_them_in_same_turn(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / f"{THREAD}.json").write_text(json.dumps({
+            "turn": TURN,
+            "permissions": ["id:known-call", "fallback:Bash:random-marker"],
+            "questions": ["id:known-call", "fallback:request_user_input:random-marker"],
+            "updatedAt": 1,
+        }))
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="unrelated-call")
+        state = self.state()
+        self.assertEqual(state["turn"], TURN)
+        self.assertEqual(state["permissions"], ["id:known-call"])
+        self.assertEqual(state["questions"], ["id:known-call"])
+        self.event("PostToolUse", tool_name="request_user_input", tool_use_id="known-call")
+        self.assertEqual(self.state()["permissions"], [])
+        self.assertEqual(self.state()["questions"], [])
 
     def test_question_ids_clear_and_old_turn_events_do_not_touch_new_turn(self):
         self.event("UserPromptSubmit")

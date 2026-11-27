@@ -2,47 +2,55 @@
 #import "CAActivityStore.h"
 #import <AppKit/AppKit.h>
 
-// Only match request markers to the exact turn reported by the running desktop app.
-static NSDictionary *currentStatus(NSArray<NSDictionary *> *activities, NSURL *requests) {
-    if (!activities) return @{@"state": @"unknown"};
-    NSDictionary *best = @{@"state": @"ready"};
-    NSInteger bestPriority = 0;
-    double newest = 0;
+static BOOL hasTrackedRequests(id entries, BOOL currentFormat) {
+    if (![entries isKindOfClass:NSArray.class]) return NO;
+    for (id entry in entries) {
+        if (![entry isKindOfClass:NSString.class]) continue;
+        if (([entry hasPrefix:@"id:"] && [entry length] > 3) ||
+            (currentFormat && [entry hasPrefix:@"sha256:"] && [entry length] == 71)) return YES;
+    }
+    return NO;
+}
+
+// A v1 random fallback could never identify a particular completed tool call.
+static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities, NSURL *requests) {
+    NSMutableArray *rows = [NSMutableArray array];
     for (NSDictionary *activity in activities) {
         NSString *thread = activity[@"thread"];
         if (![[NSUUID alloc] initWithUUIDString:thread]) continue;
         NSString *state = activity[@"state"];
-        if (![state isEqual:@"working"] && ![state isEqual:@"question"]) continue;
+        BOOL finished = [state isEqual:@"ready"];
+        if (!finished && ![state isEqual:@"working"] && ![state isEqual:@"question"]) continue;
         double observed = [activity[@"observed"] doubleValue];
         NSURL *marker = [requests URLByAppendingPathComponent:
                          [thread.lowercaseString stringByAppendingPathExtension:@"json"]];
-        NSData *data = [NSData dataWithContentsOfURL:marker];
+        NSData *data = finished ? nil : [NSData dataWithContentsOfURL:marker];
         NSDictionary *record = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         if ([record isKindOfClass:NSDictionary.class] && [activity[@"turn"] length] &&
             [record[@"turn"] isEqual:activity[@"turn"]]) {
-            NSArray *permissions = record[@"permissions"];
-            NSArray *questions = record[@"questions"];
-            if ([permissions isKindOfClass:NSArray.class] && permissions.count) state = @"permission";
-            else if ([questions isKindOfClass:NSArray.class] && questions.count) state = @"question";
+            BOOL currentFormat = [record[@"schemaVersion"] isEqual:@2];
+            if (hasTrackedRequests(record[@"permissions"], currentFormat)) state = @"permission";
+            else if (hasTrackedRequests(record[@"questions"], currentFormat)) state = @"question";
             if ([record[@"updatedAt"] isKindOfClass:NSNumber.class])
                 observed = MAX(observed, [record[@"updatedAt"] doubleValue]);
         }
-        NSInteger priority = [state isEqual:@"permission"] ? 3 : ([state isEqual:@"question"] ? 2 : 1);
-        BOOL sameTime = priority == bestPriority && observed == newest;
-        if (priority > bestPriority || (priority == bestPriority && observed > newest) ||
-            (sameTime && [thread compare:best[@"thread"]] == NSOrderedDescending)) {
-            best = @{@"state": state, @"thread": thread};
-            bestPriority = priority;
-            newest = observed;
-        }
+        NSInteger priority = finished ? -1 : 0;
+        if ([state isEqual:@"question"]) priority = 1;
+        if ([state isEqual:@"permission"]) priority = 2;
+        [rows addObject:@{@"thread": thread, @"label": activity[@"label"] ?: @"",
+                          @"state": state, @"priority": @(priority), @"observed": @(observed)}];
     }
-    return best;
+    // Navigation follows creation order for UUIDv7 chat IDs, independent of changing status.
+    [rows sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"thread" ascending:YES]]];
+    return rows;
 }
 
 @interface CAStatusSource ()
 @property (nonatomic, copy) void (^update)(NSString *);
-@property (nonatomic, copy) NSString *targetThread;
-@property (nonatomic, copy) NSString *lastState;
+@property (nonatomic, copy) NSArray<NSDictionary *> *sessions;
+@property (nonatomic, copy) NSString *pinnedThread;
+@property (nonatomic, copy) NSArray *lastPresentation;
+@property (nonatomic) NSUInteger selectedIndex;
 @property (nonatomic, strong) dispatch_source_t timer;
 @property (nonatomic) NSUInteger generation;
 @end
@@ -52,6 +60,58 @@ static NSDictionary *currentStatus(NSArray<NSDictionary *> *activities, NSURL *r
     self = [super init];
     if (self) _update = [update copy];
     return self;
+}
+
+- (NSUInteger)sessionCount { return self.sessions.count; }
+- (NSDictionary *)selection {
+    return self.selectedIndex < self.sessionCount ? self.sessions[self.selectedIndex] : nil;
+}
+- (NSString *)targetThread { return self.selection[@"thread"]; }
+- (NSString *)sessionLabel { return self.selection[@"label"]; }
+
+- (NSUInteger)attentionCount {
+    NSUInteger count = 0;
+    for (NSDictionary *row in self.sessions)
+        if ([row[@"priority"] integerValue] > 0 && ![row[@"thread"] isEqual:self.targetThread]) ++count;
+    return count;
+}
+
+- (void)publishWithFallback:(NSString *)fallback {
+    NSString *state = self.selection[@"state"] ?: fallback;
+    NSArray *visible = @[state, self.targetThread ?: @"", self.sessionLabel ?: @"",
+                         @(self.selectedIndex), @(self.sessionCount), @(self.attentionCount)];
+    if (![self.lastPresentation isEqual:visible]) {
+        self.lastPresentation = visible;
+        self.update(state);
+    }
+}
+
+- (void)acceptRows:(NSArray<NSDictionary *> *)rows fallback:(NSString *)fallback {
+    self.sessions = rows;
+    NSUInteger pin = self.pinnedThread ? [[rows valueForKey:@"thread"] indexOfObject:self.pinnedThread] : NSNotFound;
+    if (pin != NSNotFound && pin < rows.count) {
+        self.selectedIndex = pin;
+    } else {
+        if (![fallback isEqual:@"unknown"]) self.pinnedThread = nil;
+        NSUInteger best = 0;
+        for (NSUInteger i = 1; i < rows.count; ++i) {
+            NSDictionary *row = rows[i], *leader = rows[best];
+            NSComparisonResult rank = [row[@"priority"] compare:leader[@"priority"]];
+            if (rank == NSOrderedDescending ||
+                (rank == NSOrderedSame && [row[@"observed"] compare:leader[@"observed"]] != NSOrderedAscending))
+                best = i;
+        }
+        self.selectedIndex = best;
+    }
+    [self publishWithFallback:fallback];
+}
+
+- (void)cycleBy:(NSInteger)delta {
+    NSInteger count = (NSInteger)self.sessionCount;
+    if (count <= 1 || delta == 0) return;
+    self.selectedIndex = ((NSInteger)self.selectedIndex + delta % count + count) % count;
+    self.pinnedThread = self.targetThread;
+    [self publishWithFallback:@"ready"];
 }
 
 - (void)start {
@@ -71,20 +131,14 @@ static NSDictionary *currentStatus(NSArray<NSDictionary *> *activities, NSURL *r
         @autoreleasepool {
             NSRunningApplication *app = [NSRunningApplication
                 runningApplicationsWithBundleIdentifier:@"com.openai.codex"].firstObject;
-            NSDictionary *status = @{@"state": @"offline"};
-            if (app) {
-                NSDate *launch = app.launchDate;
-                status = launch ? currentStatus([CAActivityStore activitiesAtHome:home launchDate:launch], requests)
-                                : @{@"state": @"unknown"};
-            }
+            NSArray *activities = app.launchDate ?
+                [CAActivityStore activitiesAtHome:home launchDate:app.launchDate] : nil;
+            NSString *fallback = !app ? @"offline" : (activities ? @"ready" : @"unknown");
+            NSArray *rows = sessionRows(activities, requests);
             dispatch_async(dispatch_get_main_queue(), ^{
                 CAStatusSource *source = weakSelf;
                 if (!source || source.generation != generation) return;
-                source.targetThread = status[@"thread"];
-                if (![source.lastState isEqual:status[@"state"]]) {
-                    source.lastState = status[@"state"];
-                    source.update(source.lastState);
-                }
+                [source acceptRows:rows fallback:fallback];
             });
         }
     });
@@ -95,8 +149,10 @@ static NSDictionary *currentStatus(NSArray<NSDictionary *> *activities, NSURL *r
     ++_generation;
     if (self.timer) dispatch_source_cancel(self.timer);
     self.timer = nil;
-    self.lastState = nil;
-    self.targetThread = nil;
+    self.lastPresentation = nil;
+    self.sessions = nil;
+    self.pinnedThread = nil;
+    self.selectedIndex = 0;
 }
 
 - (void)dealloc {

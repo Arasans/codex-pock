@@ -5,8 +5,11 @@
 #import <unistd.h>
 #import <errno.h>
 #import <stdio.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <sqlite3.h>
 
 static NSString * const HookStateDirectory = @"Library/Application Support/CodexPock/requests";
+static const NSInteger HookStateVersion = 2;
 static const NSUInteger MaximumInputBytes = 8 * 1024 * 1024;
 
 static NSString *StringValue(id value) {
@@ -35,44 +38,120 @@ static NSData *ReadStdin(void) {
     return data;
 }
 
-static NSString *UniqueRequestKey(NSDictionary *input, NSString *toolName) {
-    NSString *toolUseID = StringValue(input[@"tool_use_id"]);
-    if (toolUseID.length > 0) return [@"id:" stringByAppendingString:toolUseID];
-    return [NSString stringWithFormat:@"fallback:%@:%@", toolName, NSUUID.UUID.UUIDString.lowercaseString];
+static NSString *InputDigestKey(NSDictionary *input, NSString *toolName) {
+    id toolInput = input[@"tool_input"];
+    id identity = nil;
+    if ([toolName isEqualToString:@"Bash"] || [toolName isEqualToString:@"apply_patch"]) {
+        identity = [toolInput isKindOfClass:NSDictionary.class] ? StringValue(toolInput[@"command"]) : nil;
+    } else if ([toolInput isKindOfClass:NSDictionary.class] && [toolInput count] > 0) {
+        identity = toolInput;
+    } else if ([toolInput isKindOfClass:NSArray.class] && [toolInput count] > 0) {
+        identity = toolInput;
+    }
+    if (!identity) return nil;
+
+    NSData *canonical = [NSJSONSerialization dataWithJSONObject:@{@"tool": toolName, @"input": identity}
+                                                        options:NSJSONWritingSortedKeys error:nil];
+    if (!canonical) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(canonical.bytes, (CC_LONG)canonical.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return [@"sha256:" stringByAppendingString:hex];
 }
 
-static BOOL IsFallbackForTool(NSString *key, NSString *toolName) {
-    NSString *prefix = [NSString stringWithFormat:@"fallback:%@:", toolName];
-    return [key hasPrefix:prefix];
+static NSString *RequestKey(NSDictionary *input, NSString *toolName) {
+    NSString *toolUseID = StringValue(input[@"tool_use_id"]);
+    return toolUseID.length > 0 ? [@"id:" stringByAppendingString:toolUseID] : InputDigestKey(input, toolName);
 }
 
-static BOOL CanRemoveRequest(NSArray<NSString *> *requests, NSDictionary *input, NSString *toolName) {
-    NSString *toolUseID = StringValue(input[@"tool_use_id"]);
-    if (toolUseID.length > 0 && [requests containsObject:[@"id:" stringByAppendingString:toolUseID]]) return YES;
-    NSUInteger fallbackCount = 0;
-    for (NSString *key in requests) {
-        if (IsFallbackForTool(key, toolName) && ++fallbackCount > 1) return NO;
-    }
-    return fallbackCount == 1;
+static void AddRequest(NSMutableArray<NSString *> *requests, NSString *key) {
+    if (!key) return;
+    if ([key hasPrefix:@"id:"] && [requests containsObject:key]) return;
+    [requests addObject:key];
 }
 
-static void RemoveRequest(NSMutableArray<NSString *> *requests, NSDictionary *input, NSString *toolName) {
-    NSString *toolUseID = StringValue(input[@"tool_use_id"]);
-    if (toolUseID.length > 0) {
-        NSString *key = [@"id:" stringByAppendingString:toolUseID];
-        if ([requests containsObject:key]) {
-            [requests removeObject:key];
-            return;
-        }
-    }
+static BOOL RemoveRequest(NSMutableArray<NSString *> *requests, NSString *key) {
+    NSUInteger index = key ? [requests indexOfObject:key] : NSNotFound;
+    if (index == NSNotFound) return NO;
+    [requests removeObjectAtIndex:index];
+    return YES;
+}
 
-    NSMutableArray<NSString *> *fallbacks = [NSMutableArray array];
-    for (NSString *key in requests) {
-        if (IsFallbackForTool(key, toolName)) [fallbacks addObject:key];
+static NSArray<NSString *> *LegacyIDRequests(id value) {
+    if (![value isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<NSString *> *valid = [NSMutableArray array];
+    for (id key in value) {
+        if ([key isKindOfClass:NSString.class] && [key hasPrefix:@"id:"] && [key length] > 3 && ![valid containsObject:key])
+            [valid addObject:key];
     }
-    // PermissionRequest does not document tool_use_id. Clear a fallback only when
-    // exactly one same-tool request is outstanding; ambiguity must not clear another call.
-    if (fallbacks.count == 1) [requests removeObject:fallbacks.firstObject];
+    return valid;
+}
+
+static NSString *TurnApprovalsReviewer(NSDictionary *input, NSString *threadID) {
+    NSString *turnID = StringValue(input[@"turn_id"]);
+    NSString *transcriptPath = StringValue(input[@"transcript_path"]);
+    NSString *codexHome = StringValue(NSProcessInfo.processInfo.environment[@"CODEX_HOME"]);
+    NSString *home = StringValue(NSProcessInfo.processInfo.environment[@"HOME"]);
+    if (turnID.length == 0 || transcriptPath.length == 0 || ![transcriptPath isAbsolutePath]) return nil;
+    if (codexHome.length == 0) codexHome = [home stringByAppendingPathComponent:@".codex"];
+    if (![codexHome isAbsolutePath]) return nil;
+
+    NSString *databasePath = [codexHome stringByAppendingPathComponent:@"thread_history_1.sqlite"];
+    sqlite3 *database = NULL;
+    if (sqlite3_open_v2(databasePath.fileSystemRepresentation, &database,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
+        if (database) sqlite3_close(database);
+        return nil;
+    }
+    sqlite3_busy_timeout(database, 100);
+    sqlite3_stmt *statement = NULL;
+    const char *sql = "SELECT rollout_byte_offset FROM thread_turns WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1";
+    sqlite3_int64 offset = -1;
+    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(statement, 1, threadID.UTF8String, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(statement, 2, turnID.UTF8String, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_type(statement, 0) == SQLITE_INTEGER)
+            offset = sqlite3_column_int64(statement, 0);
+    }
+    if (statement) sqlite3_finalize(statement);
+    sqlite3_close(database);
+    if (offset < 0) return nil;
+
+    int transcriptFD = open(transcriptPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (transcriptFD < 0) return nil;
+    struct stat info;
+    if (fstat(transcriptFD, &info) != 0 || !S_ISREG(info.st_mode) || offset > info.st_size) {
+        close(transcriptFD);
+        return nil;
+    }
+    uint8_t bytes[64 * 1024];
+    ssize_t count = pread(transcriptFD, bytes, sizeof(bytes), (off_t)offset);
+    close(transcriptFD);
+    if (count <= 0) return nil;
+
+    NSUInteger start = 0;
+    for (NSUInteger i = 0; i < (NSUInteger)count; i++) {
+        if (bytes[i] != '\n') continue;
+        NSData *line = [NSData dataWithBytes:bytes + start length:i - start];
+        start = i + 1;
+        NSDictionary *record = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
+        if (![record isKindOfClass:NSDictionary.class] || ![record[@"type"] isEqual:@"turn_context"]) continue;
+        NSDictionary *payload = [record[@"payload"] isKindOfClass:NSDictionary.class] ? record[@"payload"] : nil;
+        if (![StringValue(payload[@"turn_id"]) isEqualToString:turnID]) continue;
+        return StringValue(payload[@"approvals_reviewer"]);
+    }
+    return nil;
+}
+
+static BOOL IsAutoReviewedPermissionTool(NSString *toolName) {
+    return [toolName isEqualToString:@"Bash"] || [toolName isEqualToString:@"apply_patch"] ||
+           [toolName hasPrefix:@"mcp__"];
+}
+
+static BOOL IsAutoReviewedPermission(NSDictionary *input, NSString *threadID, NSString *toolName) {
+    if (!IsAutoReviewedPermissionTool(toolName)) return NO;
+    return [TurnApprovalsReviewer(input, threadID) isEqualToString:@"auto_review"];
 }
 
 static NSDictionary *ReadState(NSString *statePath) {
@@ -81,9 +160,12 @@ static NSDictionary *ReadState(NSString *statePath) {
     if (![old isKindOfClass:NSDictionary.class]) old = nil;
 
     NSString *oldTurn = StringValue(old[@"turn"]) ?: @"";
-    NSArray *permissions = [old[@"permissions"] isKindOfClass:NSArray.class] ? old[@"permissions"] : @[];
-    NSArray *questions = [old[@"questions"] isKindOfClass:NSArray.class] ? old[@"questions"] : @[];
+    BOOL currentVersion = [old[@"schemaVersion"] integerValue] == HookStateVersion;
+    NSArray *permissions = currentVersion && [old[@"permissions"] isKindOfClass:NSArray.class] ? old[@"permissions"] : LegacyIDRequests(old[@"permissions"]);
+    NSArray *questions = currentVersion && [old[@"questions"] isKindOfClass:NSArray.class] ? old[@"questions"] : LegacyIDRequests(old[@"questions"]);
     return @{
+        @"schemaVersion": @(HookStateVersion),
+        @"_migrated": @(!currentVersion),
         @"turn": oldTurn,
         @"permissions": [permissions mutableCopy],
         @"questions": [questions mutableCopy],
@@ -158,6 +240,12 @@ static void UpdateState(NSDictionary *input) {
         [permissions removeAllObjects];
         [questions removeAllObjects];
     } else if (turnID.length > 0 && stateTurn.length > 0 && ![turnID isEqualToString:stateTurn]) {
+        if ([state[@"_migrated"] boolValue]) {
+            NSDictionary *migrated = @{@"schemaVersion": @(HookStateVersion), @"turn": stateTurn,
+                                       @"permissions": permissions, @"questions": questions,
+                                       @"updatedAt": @((long long)NSDate.date.timeIntervalSince1970)};
+            WriteStateAtomically(migrated, statePath, directory);
+        }
         flock(lockFD, LOCK_UN);
         close(lockFD);
         return;
@@ -168,19 +256,21 @@ static void UpdateState(NSDictionary *input) {
     if ([event isEqualToString:@"UserPromptSubmit"] || [event isEqualToString:@"SessionStart"]) {
         // These events only reset state above.
     } else if ([event isEqualToString:@"PermissionRequest"]) {
-        NSString *key = UniqueRequestKey(input, toolName);
-        if (![permissions containsObject:key]) [permissions addObject:key];
+        if (!IsAutoReviewedPermission(input, threadID, toolName)) AddRequest(permissions, RequestKey(input, toolName));
     } else if ([event isEqualToString:@"PreToolUse"]) {
         if ([toolName isEqualToString:@"request_user_input"]) {
-            NSString *key = UniqueRequestKey(input, toolName);
-            if (![questions containsObject:key]) [questions addObject:key];
+            AddRequest(questions, RequestKey(input, toolName));
         }
     } else if ([event isEqualToString:@"PostToolUse"]) {
-        if (CanRemoveRequest(permissions, input, toolName)) {
-            RemoveRequest(permissions, input, toolName);
-        } else if (CanRemoveRequest(questions, input, toolName)) {
-            RemoveRequest(questions, input, toolName);
-        } else {
+        NSString *requestKey = permissions.count || questions.count ? RequestKey(input, toolName) : nil;
+        BOOL removedPermission = RemoveRequest(permissions, requestKey);
+        BOOL removedQuestion = RemoveRequest(questions, requestKey);
+        if (requestKey && [requestKey hasPrefix:@"id:"]) {
+            NSString *digestKey = InputDigestKey(input, toolName);
+            if (!removedPermission) removedPermission = RemoveRequest(permissions, digestKey);
+            if (!removedQuestion) removedQuestion = RemoveRequest(questions, digestKey);
+        }
+        if (!removedPermission && !removedQuestion && ![state[@"_migrated"] boolValue]) {
             flock(lockFD, LOCK_UN);
             close(lockFD);
             return;
@@ -195,7 +285,7 @@ static void UpdateState(NSDictionary *input) {
         return;
     }
 
-    NSDictionary *updated = @{@"turn": stateTurn, @"permissions": permissions, @"questions": questions,
+    NSDictionary *updated = @{@"schemaVersion": @(HookStateVersion), @"turn": stateTurn, @"permissions": permissions, @"questions": questions,
                               @"updatedAt": @((long long)NSDate.date.timeIntervalSince1970)};
     WriteStateAtomically(updated, statePath, directory);
     flock(lockFD, LOCK_UN);

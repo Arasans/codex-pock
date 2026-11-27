@@ -40,6 +40,7 @@ xcrun clang \
   -fmodules-cache-path="$OUT_DIR/ModuleCache" \
   "$SOURCE_DIR/CodexPockHook.m" \
   -framework Foundation \
+  -lsqlite3 \
   -o "$HOOK"
 codesign --force --sign - --timestamp=none "$HOOK"
 
@@ -51,6 +52,7 @@ cp "$SOURCE_DIR/Install.command" "$SOURCE_DIR/install_hooks.py" "$SOURCE_DIR/ins
 cp -R "$BUNDLE" "$STAGING/"
 cp "$HOOK" "$STAGING/"
 if [[ -f "$SOURCE_DIR/LICENSE" ]]; then cp "$SOURCE_DIR/LICENSE" "$STAGING/"; fi
-if [[ -f "$SOURCE_DIR/docs/status-preview.png" ]]; then mkdir -p "$STAGING/docs"; cp "$SOURCE_DIR/docs/status-preview.png" "$STAGING/docs/"; fi
+mkdir -p "$STAGING/docs"
+cp "$SOURCE_DIR/docs/status-preview.png" "$SOURCE_DIR/docs/sessions-preview.png" "$STAGING/docs/"
 ditto -c -k --norsrc --keepParent "$STAGING" "$OUT_DIR/CodexPock.zip"
 echo "Created release package: $OUT_DIR/CodexPock.zip"

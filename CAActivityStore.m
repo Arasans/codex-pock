@@ -9,7 +9,7 @@ static NSString * const CAQuestionReplyClosingTag = @"</send_user_message_questi
 static sqlite3 *CAOpenReadOnlyDatabase(NSURL *url) {
     sqlite3 *database = NULL;
     if (!url.isFileURL || sqlite3_open_v2(url.fileSystemRepresentation, &database,
-                                           SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+                                           SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI,
                                            NULL) != SQLITE_OK) {
         if (database) sqlite3_close(database);
         return NULL;
@@ -26,6 +26,29 @@ static sqlite3 *CAOpenReadOnlyDatabase(NSURL *url) {
 static NSString *CAStringColumn(sqlite3_stmt *statement, int column) {
     const unsigned char *value = sqlite3_column_text(statement, column);
     return value ? [NSString stringWithUTF8String:(const char *)value] : nil;
+}
+
+static NSString *CAReadableLabel(NSString *raw) {
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    for (NSString *part in [raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+        if (part.length > 0) [words addObject:part];
+    }
+    NSString *cleaned = [words componentsJoinedByString:@" "];
+    if (cleaned.length == 0) return nil;
+
+    __block NSUInteger end = 0;
+    __block NSUInteger count = 0;
+    [cleaned enumerateSubstringsInRange:NSMakeRange(0, cleaned.length)
+                                options:NSStringEnumerationByComposedCharacterSequences
+                             usingBlock:^(NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
+        if (count == 80) {
+            *stop = YES;
+            return;
+        }
+        end = NSMaxRange(substringRange);
+        count++;
+    }];
+    return [cleaned substringToIndex:end];
 }
 
 static NSString *CANormalizedUUID(NSString *value) {
@@ -64,20 +87,101 @@ static BOOL CAReadActiveThreads(sqlite3 *database,
 }
 
 static BOOL CAReadCurrentTurn(sqlite3 *database, NSString *thread, NSString **turnId) {
-    const char *sql = "SELECT turn_id FROM thread_turns WHERE thread_id = ?1 AND status = 'inProgress' ORDER BY started_at DESC LIMIT 1";
+    const char *sql = "SELECT turn_id, status FROM thread_turns WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT 1";
     sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) != SQLITE_OK) return NO;
+    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) != SQLITE_OK) {
+        const char *legacySQL = "SELECT turn_id, status FROM thread_turns WHERE thread_id = ?1 ORDER BY started_at DESC LIMIT 1";
+        if (sqlite3_prepare_v2(database, legacySQL, -1, &statement, NULL) != SQLITE_OK) return NO;
+    }
     sqlite3_bind_text(statement, 1, thread.UTF8String, -1, SQLITE_TRANSIENT);
 
     int result = sqlite3_step(statement);
     if (result == SQLITE_ROW) {
         NSString *rawTurn = CAStringColumn(statement, 0);
         NSString *normalizedTurn = rawTurn.length > 0 ? CANormalizedUUID(rawTurn) : nil;
-        if (normalizedTurn) *turnId = normalizedTurn;
+        if (normalizedTurn && [CAStringColumn(statement, 1) isEqual:@"inProgress"]) *turnId = normalizedTurn;
         result = SQLITE_DONE;
     }
     sqlite3_finalize(statement);
     return result == SQLITE_DONE;
+}
+
+static NSString *CAReadThreadLabel(sqlite3 *database, NSString *thread) {
+    const char *sql = "SELECT display_title FROM local_thread_catalog WHERE host_id = 'local' AND thread_id = ?1 LIMIT 1";
+    sqlite3_stmt *statement = NULL;
+    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) != SQLITE_OK) return nil;
+    sqlite3_bind_text(statement, 1, thread.UTF8String, -1, SQLITE_TRANSIENT);
+
+    NSString *label = sqlite3_step(statement) == SQLITE_ROW ? CAReadableLabel(CAStringColumn(statement, 0)) : nil;
+    sqlite3_finalize(statement);
+    return label;
+}
+
+static BOOL CAAttachReadOnlyDatabase(sqlite3 *database, NSURL *url, NSString *schema) {
+    if (!url.isFileURL) return NO;
+    sqlite3_stmt *statement = NULL;
+    if (sqlite3_prepare_v2(database, "ATTACH DATABASE ?1 AS ?2", -1, &statement, NULL) != SQLITE_OK) return NO;
+    NSString *uri = [url.absoluteString stringByAppendingString:@"?mode=ro"];
+    sqlite3_bind_text(statement, 1, uri.UTF8String, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 2, schema.UTF8String, -1, SQLITE_TRANSIENT);
+    int result = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    return result == SQLITE_DONE;
+}
+
+static void CAReadRecentSessions(sqlite3 *historyDatabase,
+                                 NSURL *codexHome,
+                                 sqlite3_int64 nowSeconds,
+                                 NSMutableArray<NSDictionary<NSString *, id> *> *activities) {
+    NSUInteger count = activities.count;
+    if (count >= 2) return;
+
+    NSURL *stateURL = [codexHome URLByAppendingPathComponent:@"state_5.sqlite" isDirectory:NO];
+    NSURL *catalogURL = [codexHome URLByAppendingPathComponent:@"sqlite/codex.db" isDirectory:NO];
+    if (!CAAttachReadOnlyDatabase(historyDatabase, stateURL, @"app_state") ||
+        !CAAttachReadOnlyDatabase(historyDatabase, catalogURL, @"app_catalog")) return;
+
+    const char *sql =
+        "SELECT s.id, t.turn_id, t.completed_at, c.display_title "
+        "FROM app_state.threads s "
+        "JOIN app_catalog.local_thread_catalog c ON c.host_id = 'local' AND c.thread_id = s.id AND c.missing_candidate = 0 "
+        "JOIN thread_turns t ON t.thread_id = s.id AND t.rollout_ordinal = "
+        "  (SELECT MAX(last.rollout_ordinal) FROM thread_turns last WHERE last.thread_id = s.id) "
+        "WHERE s.originator = 'Codex Desktop' AND c.source_kind = 'vscode' AND s.archived = 0 AND s.attached_thread_parent_id IS NULL "
+        "  AND s.recency_at >= ?1 AND s.id IS NOT ?4 "
+        "  AND t.status IN ('completed','failed','interrupted') AND t.completed_at BETWEEN ?1 AND ?2 "
+        "ORDER BY t.completed_at DESC, s.id LIMIT ?3";
+    sqlite3_stmt *statement = NULL;
+    if (sqlite3_prepare_v2(historyDatabase, sql, -1, &statement, NULL) != SQLITE_OK) return;
+
+    sqlite3_int64 cutoffSeconds = nowSeconds - 24 * 60 * 60;
+    NSUInteger recentLimit = 2 - count;
+    sqlite3_bind_int64(statement, 1, cutoffSeconds);
+    sqlite3_bind_int64(statement, 2, nowSeconds);
+    sqlite3_bind_int64(statement, 3, (sqlite3_int64)recentLimit);
+    // A live chat may finish between the activity read and this query.
+    NSString *liveThread = activities.firstObject[@"thread"];
+    sqlite3_bind_text(statement, 4, liveThread.UTF8String, -1, SQLITE_TRANSIENT);
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *recent = [NSMutableArray array];
+    int result = SQLITE_OK;
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        NSString *thread = CANormalizedUUID(CAStringColumn(statement, 0));
+        NSString *turn = CANormalizedUUID(CAStringColumn(statement, 1));
+        sqlite3_int64 completed = sqlite3_column_int64(statement, 2);
+        if (!thread || !turn || completed < cutoffSeconds || completed > nowSeconds) continue;
+        NSString *label = CAReadableLabel(CAStringColumn(statement, 3));
+        NSMutableDictionary<NSString *, id> *activity = [@{
+            @"thread": thread,
+            @"turn": turn,
+            @"state": @"ready",
+            @"observed": @(completed)
+        } mutableCopy];
+        if (label.length > 0) activity[@"label"] = label;
+        [recent addObject:activity];
+    }
+    sqlite3_finalize(statement);
+    if (result == SQLITE_DONE) [activities addObjectsFromArray:recent];
 }
 
 static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSString *turn, BOOL *outstanding) {
@@ -179,14 +283,19 @@ static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSStr
             }
 
             sqlite3_int64 observedMilliseconds = [activeThreads[thread] longLongValue];
-            [activities addObject:@{
+            NSMutableDictionary<NSString *, id> *activity = [@{
                 @"thread": thread,
                 @"turn": turn,
                 @"state": hasQuestion ? @"question" : @"working",
                 @"observed": @((double)observedMilliseconds / 1000.0)
-            }];
+            } mutableCopy];
+            NSString *label = CAReadThreadLabel(activeDatabase, thread);
+            if (label.length > 0) activity[@"label"] = label;
+            [activities addObject:activity];
         }
     }
+
+    if (succeeded) CAReadRecentSessions(historyDatabase, codexHome, nowMilliseconds / 1000, activities);
 
     sqlite3_close(activeDatabase);
     sqlite3_close(historyDatabase);
