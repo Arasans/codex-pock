@@ -1,10 +1,10 @@
 # Codex Pock
 
-See what Codex is doing on your MacBook Pro’s Touch Bar. Swipe between active and recently finished local chats. Tap to open the selected chat.
+See what Codex is doing on your MacBook Pro’s Touch Bar. Swipe between active and unread local chats. Tap to open the selected chat.
 
 **[Download the macOS installer](https://github.com/Arasans/codex-pock/releases/latest/download/CodexPock.zip)** · [Release notes](https://github.com/Arasans/codex-pock/releases/latest)
 
-![The same Touch Bar button in four states: Ready, Working, Question, and Permission needed.](docs/status-preview.png)
+![Examples of Codex Pock status labels.](docs/status-preview.png)
 
 ## Install
 
@@ -21,34 +21,59 @@ The installer runs under your account, preserves other configured hooks, and add
 
 | Touch Bar label | What’s happening |
 | --- | --- |
-| **Working** | Codex is working on a local turn. The button pulses unless Reduce Motion is on. |
-| **Ready** | The selected chat has finished its turn. Tap to reopen it. If there’s no active or recent chat, tapping opens a new chat. |
-| **Question** | A chat has an interactive question. Tap to answer it in Codex. |
-| **Permission needed** | A user-routed tool request needs review. Tap to open that chat. |
+| **Working** | Codex has an active local turn. The button pulses unless Reduce Motion is on. |
+| **Question** | An active chat has a native interactive question. Tap to answer in Codex. |
+| **Permission needed** | An active chat has a human-routed tool request. Tap to review it in Codex. |
+| **Ready** | Codex marks this chat as unread and it has no active turn. Tap to open it. |
+| **No unread** | Codex is open, but there is no active or unread chat. Tap to start a new chat. |
 | **Offline** | The desktop app is closed. Tap to open it. |
 | **Unknown** | The widget can’t read the local status yet. |
 
-### Browse chats
+## How it works
+
+Codex Pock runs inside Pock. Codex invokes **CodexPockHook** for selected lifecycle events. The hook matches requests to a session and turn, then writes small private markers using a file lock and atomic replacement. The widget polls local status about every two seconds and matches those markers to current turns. Fresh desktop presence determines which chats are working. The local turn index supplies question and permission details only when it identifies the current turn. For eligible tool requests, it rechecks reviewer routing for that same turn using bounded transcript data and a `state_5.sqlite` fallback.
+
+Choosing **Mark as unread** in Codex updates the sidebar’s saved unread list. At the next poll an inactive chat appears as **Ready**, even if it is old or has no turns. **Mark as read** removes the chat from that list and from the widget. Active work or a pending response stays visible until the turn ends.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Codex desktop] -->|lifecycle events| H[CodexPockHook]
+    H -->|locked, atomic request markers| M[(Local marker files)]
+    W[Pock Touch Bar widget] -->|polls about every 2 seconds| S[Status check]
+    M -->|match by session and turn| S
+    A[(codex.db, read only)] -->|active presence and titles| S
+    T[(thread_history_1.sqlite, read only)] -->|turn and tool records| S
+    D[(state_5.sqlite, read only)] -->|archive state and transcript location| S
+    U[Desktop sidebar unread list] -->|current identity and local host| S
+    X[Bounded current-turn transcript read] -->|reviewer routing| S
+    S --> W
+    W -->|tap selected chat| N[NSWorkspace chat deep link]
+    N --> C
+```
+
+Pock hosts the widget. Codex starts the hook for each matching event. All status data stays on the Mac. Tapping opens the selected thread through `NSWorkspace` and a Codex deep link. If the target is unavailable, it opens a new-chat composer.
+
+## Browse chats
 
 ![Two positions of the same button: Release notes is working with one other chat needing attention; Website tests has a question.](docs/sessions-preview.png)
 
-**Swipe left** across the widget for the next chat or **right** for the previous one. The counter shows your position in the list. For example, **1/2** can mean one working chat and one that just finished. An **!1** badge means one *other* chat needs a response. Tap to open the chat whose title is displayed.
+Swipe **left** for the next chat and **right** for the previous one. The counter shows your position, such as **1/2**. An **!1** badge means one *other* active chat needs a response. Tap to open the displayed chat. The title is shown even when there is only one chat. The widget looks up the title by the same thread ID it opens on tap. A missing title appears as **Codex**.
 
-The widget also recognizes **up** for next and **down** for previous when the device reports vertical travel. For Touch Bar gesture recognizers, Apple documents horizontal movement as the meaningful axis. [Apple’s Touch Bar documentation](https://developer.apple.com/documentation/appkit/nstouchbar)
+Every detected active local chat stays in the list, along with all unread, unarchived top-level chats in the local catalog. There is no age or count limit on unread chats. For **Ready**, the widget reads the desktop sidebar’s `electron-thread-read-state-v1` list from `.codex-global-state.json`, scopes it to the local host and account, and matches those IDs to available chats. Historical server read receipts may still contain entries the sidebar no longer shows. If there is only one chat, the widget omits the counter. If there are no active or unread chats, it shows **No unread** and tapping starts a new chat.
 
-Every active local chat appears in the list. When fewer than two chats are working or waiting for a response, the widget fills the remaining places up to two with the most recently finished chats from the past 24 hours. Those chats show **Ready**. With only one available chat, the widget shows a single status without a counter.
+Swiping keeps your selection while that chat remains in the list. Both directions wrap around. When the selected chat leaves the list, the widget prioritizes permission requests, then questions, ongoing work, and unread chats. Within a priority it prefers the most recently observed activity.
 
-Swiping keeps your selection while the chat is in the list. Both directions wrap around. Automatic selection gives priority to permission requests, then questions, ongoing work, and finally finished chats. Within a priority it picks the most recently observed chat.
-
-When Codex identifies an eligible tool request as **Auto-review**, the chat keeps its existing activity status. A human-routed request shows **Permission needed** until the matching tool result or turn end. Older Codex versions may omit the reviewer setting. In that case the button reflects the approval request reported by the hook. Codex hooks do not report the exact moment the user grants permission. [Codex auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+When Codex identifies an eligible tool request as **Auto-review**, the chat keeps its existing activity status. A human-routed request shows **Permission needed** until the matching tool result or turn end. If reviewer metadata is unavailable, the widget uses the hook’s request signal. Hooks do not report the exact moment a person approves or denies a request. [Codex auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
 ## Compatibility and privacy
 
 The widget and hook are universal binaries for Apple silicon and Intel. The widget targets macOS 10.15 or later. The current desktop app with Codex requires macOS 14 or later. The integration was tested on an Apple silicon Mac with a physical Touch Bar, Pock 0.9.0-22, and desktop app build 26.1120.50957. [Desktop app requirements](https://help.openai.com/en/articles/9275200-downloading-the-chatgpt-macos-app)
 
-The widget reads local Codex SQLite databases in read-only mode to identify active desktop turns, recently finished chats, their display titles, and unanswered interactive forms. For eligible permission requests, the hook uses the current turn’s metadata offset to read the reviewer setting from a bounded portion of the local session file. The hook stores turn IDs and request fingerprints under `~/Library/Application Support/CodexPock/requests/`; it does not save prompts, answers, or raw tool arguments. Neither component sends activity to a server.
+The widget reads local Codex SQLite databases in read-only mode to identify active turns, unread chats, matching display titles, unanswered interactive forms, and archive state. Request markers are matched by exact session and turn. Reviewer checks use only bounded current-turn transcript data and the local state database as a fallback. The hook stores turn IDs and request fingerprints under `~/Library/Application Support/CodexPock/requests/`; it does not save prompts, answers, or raw tool arguments. Neither component sends activity to a server.
 
-Status detection depends on Codex’s local storage format, readable reviewer metadata when available, and hook events. It recognizes interactive questions in active local turns. Plain-text questions and web-only chats are outside that scope.
+Status detection depends on Codex’s local storage format, readable reviewer metadata when available, and hook events. It recognizes native interactive questions in active local turns. Plain-text questions and web-only chats are outside that scope. When the desktop has multiple saved identities and its active account cannot be determined, the widget omits unread results. A delayed turn index can leave an active chat on **Working** until its question or permission details are available.
 
 ## Troubleshooting
 

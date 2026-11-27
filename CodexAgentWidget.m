@@ -79,7 +79,7 @@ static NSColor *CodexStatusColor(NSString *state) {
 
 - (NSSize)intrinsicContentSize {
     NSFont *font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
-    if (self.statusSource.sessionCount > 1) return NSMakeSize(CodexMultiChatWidth, 30.0);
+    if (self.statusSource.sessionCount) return NSMakeSize(CodexMultiChatWidth, 30.0);
     CGFloat width = [self measuredWidthOfText:self.attributedTitle.string ?: [NSString stringWithFormat:@"Codex · %@", self.statusLabel] font:font];
     return NSMakeSize(24.0 + width, 30.0);
 }
@@ -117,6 +117,7 @@ static NSColor *CodexStatusColor(NSString *state) {
     NSDictionary<NSString *, NSString *> *labels = @{
         @"working": @"Working",
         @"ready": @"Ready",
+        @"idle": @"No unread",
         @"question": @"Question",
         @"permission": @"Permission needed",
         @"offline": @"Offline",
@@ -143,13 +144,13 @@ static NSColor *CodexStatusColor(NSString *state) {
 }
 
 - (void)showSessionAtIndex:(NSUInteger)index total:(NSUInteger)total attention:(NSUInteger)attention label:(NSString *)label {
-    NSFont *font = [NSFont systemFontOfSize:total > 1 ? 11.0 : 12.0 weight:NSFontWeightSemibold];
+    NSFont *font = [NSFont systemFontOfSize:total ? 11.0 : 12.0 weight:NSFontWeightSemibold];
     NSString *title;
-    if (total <= 1) {
+    if (total == 0) {
         title = [NSString stringWithFormat:@"Codex · %@", self.statusLabel];
     } else {
         CGFloat titleWidth = CodexMultiChatWidth - 24.0;
-        NSString *position = [NSString stringWithFormat:@"%lu/%lu · ", (unsigned long)index + 1, (unsigned long)total];
+        NSString *position = total > 1 ? [NSString stringWithFormat:@"%lu/%lu · ", (unsigned long)index + 1, (unsigned long)total] : @"";
         NSString *name = label.length ? label : @"Codex";
         NSString *shortName = [self text:name truncatedToWidth:titleWidth - [self measuredWidthOfText:position font:font] font:font];
         NSString *firstLine = [position stringByAppendingString:shortName];

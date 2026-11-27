@@ -1,5 +1,6 @@
 #import "CAActivityStore.h"
 #import <sqlite3.h>
+#import <CommonCrypto/CommonDigest.h>
 
 static const NSTimeInterval CAActivityLaunchClockSkew = 5.0;
 static const int CAActivityBusyTimeoutMilliseconds = 200;
@@ -61,13 +62,26 @@ static NSString *CAQuestionKey(NSString *callId, NSInteger index) {
     return [NSString stringWithFormat:@"%@\n%ld", callId, (long)index];
 }
 
+static NSString *CAScopeHash(NSArray *parts) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:parts options:NSJSONWritingWithoutEscapingSlashes error:NULL];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(json.bytes, (CC_LONG)json.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < sizeof(digest); i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
 static BOOL CAReadActiveThreads(sqlite3 *database,
                                 sqlite3_int64 launchMilliseconds,
                                 sqlite3_int64 nowMilliseconds,
-                                NSMutableDictionary<NSString *, NSNumber *> *activeThreads) {
-    const char *sql = "SELECT thread_id, observed_at_ms FROM active_chat_turns";
+                                NSMutableDictionary<NSString *, NSNumber *> *activeThreads,
+                                NSMutableSet<NSString *> *identities) {
+    const char *sql = "SELECT thread_id, observed_at_ms, account_id, user_id FROM active_chat_turns";
     sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) != SQLITE_OK) return NO;
+    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) != SQLITE_OK) {
+        sql = "SELECT thread_id, observed_at_ms, NULL, NULL FROM active_chat_turns";
+        if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) != SQLITE_OK) return NO;
+    }
 
     sqlite3_int64 earliestCurrentObservation = launchMilliseconds -
         (sqlite3_int64)(CAActivityLaunchClockSkew * 1000.0);
@@ -79,6 +93,8 @@ static BOOL CAReadActiveThreads(sqlite3 *database,
 
         NSString *normalizedThread = CANormalizedUUID(thread);
         if (!normalizedThread) continue;
+        NSString *account = CAStringColumn(statement, 2), *user = CAStringColumn(statement, 3);
+        if (account.length && user.length) [identities addObject:CAScopeHash(@[@"chatgpt", account, user])];
         NSNumber *previous = activeThreads[normalizedThread];
         if (!previous || observed > previous.longLongValue) activeThreads[normalizedThread] = @(observed);
     }
@@ -129,59 +145,76 @@ static BOOL CAAttachReadOnlyDatabase(sqlite3 *database, NSURL *url, NSString *sc
     return result == SQLITE_DONE;
 }
 
-static void CAReadRecentSessions(sqlite3 *historyDatabase,
-                                 NSURL *codexHome,
-                                 sqlite3_int64 nowSeconds,
-                                 NSMutableArray<NSDictionary<NSString *, id> *> *activities) {
-    NSUInteger count = activities.count;
-    if (count >= 2) return;
+// The sidebar keeps its own per-sign-in, per-host unread set. Durable receipts can outlive this set.
+static NSDictionary *CASidebarUnreadScopes(NSURL *codexHome) {
+    NSURL *url = [codexHome URLByAppendingPathComponent:@".codex-global-state.json"];
+    NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:NULL];
+    if (!attributes) return nil;
+    NSArray *signature = @[url.path, attributes[NSFileModificationDate], attributes[NSFileSize], attributes[NSFileSystemFileNumber]];
+    @synchronized (CAActivityStore.class) {
+        static NSArray *previousSignature;
+        static NSDictionary *scopes;
+        if ([signature isEqual:previousSignature]) return scopes;
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        if (![root isKindOfClass:NSDictionary.class]) return nil;
+        id state = root[@"electron-thread-read-state-v1"];
+        if (![state isKindOfClass:NSDictionary.class] || ![state[@"version"] isEqual:@1] ||
+            ![state[@"unreadByIdentity"] isKindOfClass:NSDictionary.class]) return nil;
+        previousSignature = signature;
+        scopes = state[@"unreadByIdentity"];
+        return scopes;
+    }
+}
 
-    NSURL *stateURL = [codexHome URLByAppendingPathComponent:@"state_5.sqlite" isDirectory:NO];
-    NSURL *catalogURL = [codexHome URLByAppendingPathComponent:@"sqlite/codex.db" isDirectory:NO];
-    if (!CAAttachReadOnlyDatabase(historyDatabase, stateURL, @"app_state") ||
-        !CAAttachReadOnlyDatabase(historyDatabase, catalogURL, @"app_catalog")) return;
+static BOOL CAReadUnreadChats(sqlite3 *catalog, NSURL *codexHome, NSSet *identities, NSMutableArray *activities) {
+    NSDictionary *scopes = CASidebarUnreadScopes(codexHome);
+    if (!scopes || identities.count > 1) return NO;
+    if (!scopes.count) return YES;
+    NSString *identity = identities.anyObject;
+    if (!identity && scopes.count == 1) identity = scopes.allKeys.firstObject;
+    if (!identity) return NO;
+    id hosts = scopes[identity];
+    if (!hosts) return YES;
+    if (![hosts isKindOfClass:NSDictionary.class]) return NO;
+    NSString *local = [@"local:" stringByAppendingString:CAScopeHash(@[@"local", @"local", NSNull.null])];
+    NSArray *ids = hosts[local];
+    if (!ids) {
+        for (NSString *key in hosts) {
+            if (![key hasPrefix:@"local:"]) continue;
+            if (ids) return NO;
+            ids = hosts[key];
+        }
+    }
+    if (!ids) return YES;
+    if (![ids isKindOfClass:NSArray.class]) return NO;
+    if (!ids.count) return YES;
 
+    NSURL *stateURL = [codexHome URLByAppendingPathComponent:@"state_5.sqlite"];
+    if (!CAAttachReadOnlyDatabase(catalog, stateURL, @"app_state")) return NO;
     const char *sql =
-        "SELECT s.id, t.turn_id, t.completed_at, c.display_title "
-        "FROM app_state.threads s "
-        "JOIN app_catalog.local_thread_catalog c ON c.host_id = 'local' AND c.thread_id = s.id AND c.missing_candidate = 0 "
-        "JOIN thread_turns t ON t.thread_id = s.id AND t.rollout_ordinal = "
-        "  (SELECT MAX(last.rollout_ordinal) FROM thread_turns last WHERE last.thread_id = s.id) "
-        "WHERE s.originator = 'Codex Desktop' AND c.source_kind = 'vscode' AND s.archived = 0 AND s.attached_thread_parent_id IS NULL "
-        "  AND s.recency_at >= ?1 AND s.id IS NOT ?4 "
-        "  AND t.status IN ('completed','failed','interrupted') AND t.completed_at BETWEEN ?1 AND ?2 "
-        "ORDER BY t.completed_at DESC, s.id LIMIT ?3";
+        "SELECT DISTINCT s.id, c.display_title, s.recency_at FROM json_each(?1) u "
+        "JOIN local_thread_catalog c ON c.thread_id = u.value AND c.host_id = 'local' "
+        "JOIN app_state.threads s ON s.id = c.thread_id "
+        "WHERE u.type = 'text' AND s.archived = 0 AND c.missing_candidate = 0 "
+        "AND s.attached_thread_parent_id IS NULL AND lower(c.source_kind) NOT IN ('subagent', 'sub_agent')";
     sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(historyDatabase, sql, -1, &statement, NULL) != SQLITE_OK) return;
-
-    sqlite3_int64 cutoffSeconds = nowSeconds - 24 * 60 * 60;
-    NSUInteger recentLimit = 2 - count;
-    sqlite3_bind_int64(statement, 1, cutoffSeconds);
-    sqlite3_bind_int64(statement, 2, nowSeconds);
-    sqlite3_bind_int64(statement, 3, (sqlite3_int64)recentLimit);
-    // A live chat may finish between the activity read and this query.
-    NSString *liveThread = activities.firstObject[@"thread"];
-    sqlite3_bind_text(statement, 4, liveThread.UTF8String, -1, SQLITE_TRANSIENT);
-
-    NSMutableArray<NSDictionary<NSString *, id> *> *recent = [NSMutableArray array];
-    int result = SQLITE_OK;
+    if (sqlite3_prepare_v2(catalog, sql, -1, &statement, NULL) != SQLITE_OK) return NO;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:ids options:0 error:NULL];
+    sqlite3_bind_text(statement, 1, json.bytes, (int)json.length, SQLITE_TRANSIENT);
+    NSSet *live = [NSSet setWithArray:[activities valueForKey:@"thread"]];
+    NSMutableArray *unread = [NSMutableArray array];
+    int result;
     while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
         NSString *thread = CANormalizedUUID(CAStringColumn(statement, 0));
-        NSString *turn = CANormalizedUUID(CAStringColumn(statement, 1));
-        sqlite3_int64 completed = sqlite3_column_int64(statement, 2);
-        if (!thread || !turn || completed < cutoffSeconds || completed > nowSeconds) continue;
-        NSString *label = CAReadableLabel(CAStringColumn(statement, 3));
-        NSMutableDictionary<NSString *, id> *activity = [@{
-            @"thread": thread,
-            @"turn": turn,
-            @"state": @"ready",
-            @"observed": @(completed)
-        } mutableCopy];
-        if (label.length > 0) activity[@"label"] = label;
-        [recent addObject:activity];
+        if (!thread || [live containsObject:thread]) continue;
+        [unread addObject:@{@"thread": thread, @"label": CAReadableLabel(CAStringColumn(statement, 1)) ?: @"",
+                            @"state": @"ready", @"observed": @(sqlite3_column_double(statement, 2))}];
     }
     sqlite3_finalize(statement);
-    if (result == SQLITE_DONE) [activities addObjectsFromArray:recent];
+    if (result != SQLITE_DONE) return NO;
+    [activities addObjectsFromArray:unread];
+    return YES;
 }
 
 static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSString *turn, BOOL *outstanding) {
@@ -193,6 +226,7 @@ static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSStr
         "  FROM thread_items AS ti, json_each(ti.item_json, '$.questions') AS q "
         "  WHERE ti.thread_id = ?1 AND ti.turn_id = ?2 AND ti.item_type = 'agentMessage' "
         "    AND json_extract(ti.item_json, '$.delivery') = 'async' "
+        "    AND json_type(ti.item_json, '$.questions') = 'array' AND q.type = 'object' "
         "), reply_texts AS ("
         "  SELECT ti.rollout_ordinal, jt.value AS text "
         "  FROM thread_items AS ti, json_tree(ti.item_json) AS jt "
@@ -256,37 +290,29 @@ static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSStr
     NSURL *historyURL = [codexHome URLByAppendingPathComponent:@"thread_history_1.sqlite" isDirectory:NO];
     sqlite3 *activeDatabase = CAOpenReadOnlyDatabase(activeURL);
     sqlite3 *historyDatabase = CAOpenReadOnlyDatabase(historyURL);
-    if (!activeDatabase || !historyDatabase) {
-        if (activeDatabase) sqlite3_close(activeDatabase);
+    if (!activeDatabase) {
         if (historyDatabase) sqlite3_close(historyDatabase);
         return nil;
     }
 
     NSMutableDictionary<NSString *, NSNumber *> *activeThreads = [NSMutableDictionary dictionary];
-    BOOL succeeded = CAReadActiveThreads(activeDatabase, launchMilliseconds, nowMilliseconds, activeThreads);
+    NSMutableSet *identities = [NSMutableSet set];
+    BOOL succeeded = CAReadActiveThreads(activeDatabase, launchMilliseconds, nowMilliseconds, activeThreads, identities);
     NSMutableArray<NSDictionary<NSString *, id> *> *activities = [NSMutableArray array];
 
     if (succeeded) {
         for (NSString *thread in activeThreads) {
             NSString *turn = nil;
-            if (!CAReadCurrentTurn(historyDatabase, thread, &turn)) {
-                succeeded = NO;
-                break;
-            }
-            // A fresh-looking presence row without a live turn is stale metadata.
-            if (turn.length == 0) continue;
-
             BOOL hasQuestion = NO;
-            if (!CAReadOutstandingQuestion(historyDatabase, thread, turn, &hasQuestion)) {
-                succeeded = NO;
-                break;
-            }
+            BOOL hasCurrentTurn = historyDatabase && CAReadCurrentTurn(historyDatabase, thread, &turn) && turn.length > 0;
+            if (hasCurrentTurn)
+                CAReadOutstandingQuestion(historyDatabase, thread, turn, &hasQuestion);
 
             sqlite3_int64 observedMilliseconds = [activeThreads[thread] longLongValue];
             NSMutableDictionary<NSString *, id> *activity = [@{
                 @"thread": thread,
-                @"turn": turn,
-                @"state": hasQuestion ? @"question" : @"working",
+                @"turn": hasCurrentTurn ? turn : @"",
+                @"state": hasCurrentTurn && hasQuestion ? @"question" : @"working",
                 @"observed": @((double)observedMilliseconds / 1000.0)
             } mutableCopy];
             NSString *label = CAReadThreadLabel(activeDatabase, thread);
@@ -295,7 +321,7 @@ static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSStr
         }
     }
 
-    if (succeeded) CAReadRecentSessions(historyDatabase, codexHome, nowMilliseconds / 1000, activities);
+    if (succeeded && !CAReadUnreadChats(activeDatabase, codexHome, identities, activities) && !activities.count) succeeded = NO;
 
     sqlite3_close(activeDatabase);
     sqlite3_close(historyDatabase);

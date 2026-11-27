@@ -7,6 +7,7 @@
 #import <stdio.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <sqlite3.h>
+#import "CAApprovalRouting.h"
 
 static NSString * const HookStateDirectory = @"Library/Application Support/CodexPock/requests";
 static const NSInteger HookStateVersion = 2;
@@ -36,6 +37,11 @@ static NSData *ReadStdin(void) {
         [data appendBytes:buffer length:count];
     }
     return data;
+}
+
+static BOOL CAApprovalToolIsSupported(NSString *toolName) {
+    return [toolName isEqual:@"Bash"] || [toolName isEqual:@"apply_patch"] ||
+           [toolName hasPrefix:@"mcp__"];
 }
 
 static NSString *InputDigestKey(NSDictionary *input, NSString *toolName) {
@@ -86,72 +92,6 @@ static NSArray<NSString *> *LegacyIDRequests(id value) {
             [valid addObject:key];
     }
     return valid;
-}
-
-static NSString *TurnApprovalsReviewer(NSDictionary *input, NSString *threadID) {
-    NSString *turnID = StringValue(input[@"turn_id"]);
-    NSString *transcriptPath = StringValue(input[@"transcript_path"]);
-    NSString *codexHome = StringValue(NSProcessInfo.processInfo.environment[@"CODEX_HOME"]);
-    NSString *home = StringValue(NSProcessInfo.processInfo.environment[@"HOME"]);
-    if (turnID.length == 0 || transcriptPath.length == 0 || ![transcriptPath isAbsolutePath]) return nil;
-    if (codexHome.length == 0) codexHome = [home stringByAppendingPathComponent:@".codex"];
-    if (![codexHome isAbsolutePath]) return nil;
-
-    NSString *databasePath = [codexHome stringByAppendingPathComponent:@"thread_history_1.sqlite"];
-    sqlite3 *database = NULL;
-    if (sqlite3_open_v2(databasePath.fileSystemRepresentation, &database,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
-        if (database) sqlite3_close(database);
-        return nil;
-    }
-    sqlite3_busy_timeout(database, 100);
-    sqlite3_stmt *statement = NULL;
-    const char *sql = "SELECT rollout_byte_offset FROM thread_turns WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1";
-    sqlite3_int64 offset = -1;
-    if (sqlite3_prepare_v2(database, sql, -1, &statement, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(statement, 1, threadID.UTF8String, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(statement, 2, turnID.UTF8String, -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_type(statement, 0) == SQLITE_INTEGER)
-            offset = sqlite3_column_int64(statement, 0);
-    }
-    if (statement) sqlite3_finalize(statement);
-    sqlite3_close(database);
-    if (offset < 0) return nil;
-
-    int transcriptFD = open(transcriptPath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (transcriptFD < 0) return nil;
-    struct stat info;
-    if (fstat(transcriptFD, &info) != 0 || !S_ISREG(info.st_mode) || offset > info.st_size) {
-        close(transcriptFD);
-        return nil;
-    }
-    uint8_t bytes[64 * 1024];
-    ssize_t count = pread(transcriptFD, bytes, sizeof(bytes), (off_t)offset);
-    close(transcriptFD);
-    if (count <= 0) return nil;
-
-    NSUInteger start = 0;
-    for (NSUInteger i = 0; i < (NSUInteger)count; i++) {
-        if (bytes[i] != '\n') continue;
-        NSData *line = [NSData dataWithBytes:bytes + start length:i - start];
-        start = i + 1;
-        NSDictionary *record = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-        if (![record isKindOfClass:NSDictionary.class] || ![record[@"type"] isEqual:@"turn_context"]) continue;
-        NSDictionary *payload = [record[@"payload"] isKindOfClass:NSDictionary.class] ? record[@"payload"] : nil;
-        if (![StringValue(payload[@"turn_id"]) isEqualToString:turnID]) continue;
-        return StringValue(payload[@"approvals_reviewer"]);
-    }
-    return nil;
-}
-
-static BOOL IsAutoReviewedPermissionTool(NSString *toolName) {
-    return [toolName isEqualToString:@"Bash"] || [toolName isEqualToString:@"apply_patch"] ||
-           [toolName hasPrefix:@"mcp__"];
-}
-
-static BOOL IsAutoReviewedPermission(NSDictionary *input, NSString *threadID, NSString *toolName) {
-    if (!IsAutoReviewedPermissionTool(toolName)) return NO;
-    return [TurnApprovalsReviewer(input, threadID) isEqualToString:@"auto_review"];
 }
 
 static NSDictionary *ReadState(NSString *statePath) {
@@ -230,6 +170,8 @@ static void UpdateState(NSDictionary *input) {
     NSMutableArray<NSString *> *questions = [state[@"questions"] mutableCopy];
     NSString *toolName = StringValue(input[@"tool_name"]) ?: @"";
     NSString *stateTurn = StringValue(state[@"turn"]) ?: @"";
+    NSString *codexHome = StringValue(NSProcessInfo.processInfo.environment[@"CODEX_HOME"]);
+    if (codexHome.length == 0) codexHome = [home stringByAppendingPathComponent:@".codex"];
 
     if ([event isEqualToString:@"UserPromptSubmit"]) {
         stateTurn = turnID ?: stateTurn;
@@ -256,18 +198,29 @@ static void UpdateState(NSDictionary *input) {
     if ([event isEqualToString:@"UserPromptSubmit"] || [event isEqualToString:@"SessionStart"]) {
         // These events only reset state above.
     } else if ([event isEqualToString:@"PermissionRequest"]) {
-        if (!IsAutoReviewedPermission(input, threadID, toolName)) AddRequest(permissions, RequestKey(input, toolName));
+        if (!CAApprovalToolIsSupported(toolName) ||
+            !CAApprovalTurnUsesAutoReview(codexHome, threadID, turnID, StringValue(input[@"transcript_path"]))) {
+            NSString *key = RequestKey(input, toolName);
+            if (!CAApprovalToolIsSupported(toolName) && key) key = [@"manual:" stringByAppendingString:key];
+            AddRequest(permissions, key);
+        }
     } else if ([event isEqualToString:@"PreToolUse"]) {
         if ([toolName isEqualToString:@"request_user_input"]) {
             AddRequest(questions, RequestKey(input, toolName));
         }
     } else if ([event isEqualToString:@"PostToolUse"]) {
         NSString *requestKey = permissions.count || questions.count ? RequestKey(input, toolName) : nil;
-        BOOL removedPermission = RemoveRequest(permissions, requestKey);
+        NSString *permissionKey = requestKey;
+        BOOL supportedTool = CAApprovalToolIsSupported(toolName);
+        if (!supportedTool && permissionKey) permissionKey = [@"manual:" stringByAppendingString:permissionKey];
+        BOOL removedPermission = RemoveRequest(permissions, permissionKey);
+        if (!removedPermission && !supportedTool) removedPermission = RemoveRequest(permissions, requestKey);
         BOOL removedQuestion = RemoveRequest(questions, requestKey);
         if (requestKey && [requestKey hasPrefix:@"id:"]) {
             NSString *digestKey = InputDigestKey(input, toolName);
-            if (!removedPermission) removedPermission = RemoveRequest(permissions, digestKey);
+            NSString *permissionDigestKey = supportedTool || !digestKey ? digestKey : [@"manual:" stringByAppendingString:digestKey];
+            if (!removedPermission) removedPermission = RemoveRequest(permissions, permissionDigestKey);
+            if (!removedPermission && !supportedTool) removedPermission = RemoveRequest(permissions, digestKey);
             if (!removedQuestion) removedQuestion = RemoveRequest(questions, digestKey);
         }
         if (!removedPermission && !removedQuestion && ![state[@"_migrated"] boolValue]) {

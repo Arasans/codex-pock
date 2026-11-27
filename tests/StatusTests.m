@@ -26,12 +26,12 @@ int main(void) {
             ++updates;
         }];
         void (^apply)(NSArray *, NSString *) = ^(NSArray *activities, NSString *fallback) {
-            [source acceptRows:sessionRows(activities, requests) fallback:fallback];
+            [source acceptRows:sessionRows(activities, requests, nil) fallback:fallback];
         };
         apply(nil, @"unknown");
         assert([state isEqual:@"unknown"]);
-        apply(@[], @"ready");
-        assert([state isEqual:@"ready"] && source.sessionCount == 0);
+        apply(@[], @"idle");
+        assert([state isEqual:@"idle"] && source.sessionCount == 0);
         apply(@[a], @"ready");
         assert([state isEqual:@"working"] && [source.targetThread isEqual:threadA]);
         apply(@[b, a], @"ready");
@@ -74,15 +74,15 @@ int main(void) {
         assert([source.targetThread isEqual:threadB]);
         apply(@[], @"offline");
         assert([state isEqual:@"offline"] && !source.targetThread);
-        NSDictionary *recent = @{@"thread":threadA, @"turn":turnA, @"state":@"ready", @"observed":@100};
+        NSDictionary *unread = @{@"thread":threadA, @"turn":turnA, @"state":@"ready", @"observed":@100};
         NSDictionary *busy = @{@"thread":threadB, @"state":@"working", @"observed":@12};
-        apply(@[busy, recent], @"ready");
+        apply(@[busy, unread], @"ready");
         assert(source.sessionCount == 2 && [source.targetThread isEqual:threadB] && source.attentionCount == 0);
         [source cycleBy:1];
         assert([source.targetThread isEqual:threadA] && [state isEqual:@"ready"]); // A finished turn's permission marker stays ignored.
-        apply(@[busy, recent], @"ready");
+        apply(@[busy, unread], @"ready");
         assert([source.targetThread isEqual:threadA]);
-        apply(@[recent], @"ready");
+        apply(@[unread], @"ready");
         assert(source.sessionCount == 1 && [state isEqual:@"ready"]);
         assert([NSFileManager.defaultManager removeItemAtURL:requests error:NULL]);
         puts("OK: status, old markers, priority, session count, selection, navigation and attention");
@@ -115,39 +115,78 @@ int main(void) {
         assert([readActivities().firstObject[@"state"] isEqual:@"question"]);
         ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO thread_items VALUES('%@', '%@', 2, 'reply-1', 'userMessage', '{\"content\":[{\"type\":\"text\",\"text\":\"<send_user_message_question_reply>{\\\"questionItemId\\\":[\\\"request_user_input_async\\\",\\\"call-1\\\",0]}</send_user_message_question_reply>\"}]}')", threadA, activeTurn]);
         assert([readActivities().firstObject[@"state"] isEqual:@"working"]);
+        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO thread_items VALUES('%@','%@',3,'update','agentMessage','{\"delivery\":\"async\",\"questions\":null}')", threadA, activeTurn]);
+        assert([readActivities().firstObject[@"state"] isEqual:@"working"]); // An asynchronous status update is not a question.
         sqlite3_close(database);
         assert(sqlite3_open(activeURL.fileSystemRepresentation, &database) == SQLITE_OK);
+        ExecuteSQL(database, @"ALTER TABLE active_chat_turns ADD COLUMN account_id TEXT DEFAULT 'test-account'");
+        ExecuteSQL(database, @"ALTER TABLE active_chat_turns ADD COLUMN user_id TEXT DEFAULT 'test-user'");
         ExecuteSQL(database, @"ALTER TABLE local_thread_catalog ADD COLUMN missing_candidate INTEGER DEFAULT 0");
         ExecuteSQL(database, @"ALTER TABLE local_thread_catalog ADD COLUMN source_kind TEXT DEFAULT 'vscode'");
         ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO local_thread_catalog(host_id,thread_id,display_title) VALUES('local','%@','Second chat')", threadB]);
         sqlite3_close(database);
         NSURL *stateURL = [codexHome URLByAppendingPathComponent:@"state_5.sqlite"];
         assert(sqlite3_open(stateURL.fileSystemRepresentation, &database) == SQLITE_OK);
-        ExecuteSQL(database, @"CREATE TABLE threads(id TEXT, originator TEXT, archived INTEGER, attached_thread_parent_id TEXT, recency_at INTEGER)");
-        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO threads VALUES('%@','Codex Desktop',0,NULL,strftime('%%s','now')), ('%@','Codex Desktop',0,NULL,strftime('%%s','now'))", threadA, threadB]);
-        sqlite3_close(database);
-        assert(sqlite3_open(historyURL.fileSystemRepresentation, &database) == SQLITE_OK);
-        ExecuteSQL(database, @"ALTER TABLE thread_turns ADD COLUMN rollout_ordinal INTEGER DEFAULT 1");
-        ExecuteSQL(database, @"ALTER TABLE thread_turns ADD COLUMN completed_at INTEGER");
-        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO thread_turns VALUES('%@','%@','completed',1,2,strftime('%%s','now')-1800)", threadB, NSUUID.UUID.UUIDString.lowercaseString]);
-        apply(readActivities(), @"ready");
+        ExecuteSQL(database, @"CREATE TABLE threads(id TEXT, archived INTEGER, attached_thread_parent_id TEXT, recency_at INTEGER, rollout_path TEXT)");
+        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO threads VALUES('%@',0,NULL,1,NULL), ('%@',0,NULL,2,NULL)", threadA, threadB]);
+        ExecuteSQL(database, @"CREATE TABLE thread_read_receipts(thread_id TEXT PRIMARY KEY, first_unread_turn TEXT)");
+        NSURL *sidebar = [codexHome URLByAppendingPathComponent:@".codex-global-state.json"];
+        NSString *hostKey = @"local:092af2cb59bdd804c6f7f1cd1d85464b682974e43cd517397d25510024034d1c";
+        NSString *identity = @"c6ddc4c838afd3f4fa059d281b5272df479af2981e76d0c6d116e7ea1eaa1725";
+        void (^writeSidebar)(NSArray *, BOOL) = ^(NSArray *ids, BOOL multiple) {
+            NSMutableDictionary *scopes = [@{identity:@{hostKey:ids, @"remote:other":@[threadB]}} mutableCopy];
+            if (multiple) scopes[@"other-identity"] = @{hostKey:@[threadB]};
+            NSDictionary *snapshot = @{@"electron-thread-read-state-v1":@{@"version":@1, @"unreadByIdentity":scopes}};
+            assert([[NSJSONSerialization dataWithJSONObject:snapshot options:0 error:NULL] writeToURL:sidebar atomically:YES]);
+        };
+        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO thread_read_receipts VALUES('%@','old-turn')", threadB]);
+        writeSidebar(@[], YES);
+        assert(readActivities().count == 1); // Old durable receipts and other accounts do not populate this sidebar.
+        writeSidebar(@[threadA,threadB], YES);
+        apply(readActivities(), @"idle");
         assert(source.sessionCount == 2 && [source.targetThread isEqual:threadA] && [state isEqual:@"working"]);
         [source cycleBy:1];
         assert([source.targetThread isEqual:threadB] && [state isEqual:@"ready"] && [source.sessionLabel isEqual:@"Second chat"]);
-        ExecuteSQL(database, [NSString stringWithFormat:@"UPDATE thread_turns SET completed_at=strftime('%%s','now')-86401 WHERE thread_id='%@'", threadB]);
-        assert(readActivities().count == 1);
-        ExecuteSQL(database, @"UPDATE thread_turns SET status='completed', completed_at=strftime('%s','now')");
-        assert(readActivities().count == 2); // Both chats remain browsable after the last active turn ends.
-        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO thread_turns VALUES('%@','%@','inProgress',0,0,NULL)", threadA, NSUUID.UUID.UUIDString.lowercaseString]);
-        for (NSDictionary *row in readActivities()) assert([row[@"state"] isEqual:@"ready"]); // An orphaned older turn cannot reactivate the chat.
-        sqlite3_close(database);
-        assert(sqlite3_open(stateURL.fileSystemRepresentation, &database) == SQLITE_OK);
+        writeSidebar(@[threadA], YES);
+        apply(readActivities(), @"idle");
+        assert(source.sessionCount == 1 && [source.targetThread isEqual:threadA]); // Read anywhere, including in another client.
+        writeSidebar(@[threadA,threadB], YES);
+        assert(readActivities().count == 2); // Explicit mark unread re-adds even a chat without turns.
         ExecuteSQL(database, [NSString stringWithFormat:@"UPDATE threads SET archived=1 WHERE id='%@'", threadB]);
         assert(readActivities().count == 1);
-        ExecuteSQL(database, [NSString stringWithFormat:@"UPDATE threads SET attached_thread_parent_id='%@' WHERE id='%@'", threadB, threadA]);
-        assert(readActivities().count == 0);
+
+        NSURL *transcript = [codexHome URLByAppendingPathComponent:@"reviewer.jsonl"];
+        NSData *context = [NSJSONSerialization dataWithJSONObject:@{@"type":@"turn_context", @"payload":@{@"turn_id":activeTurn, @"approvals_reviewer":@"auto_review"}} options:0 error:NULL];
+        NSMutableData *line = [context mutableCopy];
+        [line appendBytes:"\n" length:1];
+        assert([line writeToURL:transcript atomically:YES]);
+        ExecuteSQL(database, [NSString stringWithFormat:@"UPDATE threads SET rollout_path='%@' WHERE id='%@'", transcript.path, threadA]);
+        sqlite3_close(database);
+        assert(sqlite3_open(historyURL.fileSystemRepresentation, &database) == SQLITE_OK);
+        ExecuteSQL(database, @"ALTER TABLE thread_turns ADD COLUMN rollout_ordinal INTEGER DEFAULT 1");
+        ExecuteSQL(database, @"ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset INTEGER DEFAULT 0");
+        NSURL *pending = [codexHome URLByAppendingPathComponent:[threadA stringByAppendingPathExtension:@"json"]];
+        NSMutableDictionary *legacy = [@{@"schemaVersion":@2, @"turn":activeTurn, @"permissions":@[@"id:legacy"]} mutableCopy];
+        assert([[NSJSONSerialization dataWithJSONObject:legacy options:0 error:NULL] writeToURL:pending atomically:YES]);
+        assert([sessionRows(readActivities(), codexHome, codexHome).firstObject[@"state"] isEqual:@"working"]);
+        legacy[@"permissions"] = @[@"manual:id:manual"];
+        assert([[NSJSONSerialization dataWithJSONObject:legacy options:0 error:NULL] writeToURL:pending atomically:YES]);
+        assert([sessionRows(readActivities(), codexHome, codexHome).firstObject[@"state"] isEqual:@"permission"]);
+        ExecuteSQL(database, @"UPDATE thread_turns SET status='completed'");
+        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO thread_turns VALUES('%@','%@','inProgress',0,0,0)", threadA, NSUUID.UUID.UUIDString.lowercaseString]);
+        apply(readActivities(), @"idle");
+        assert(source.sessionCount == 1 && [state isEqual:@"working"]); // Live sidebar presence wins when turn history lags.
+        sqlite3_close(database);
+        assert(sqlite3_open(activeURL.fileSystemRepresentation, &database) == SQLITE_OK);
+        ExecuteSQL(database, @"DELETE FROM active_chat_turns");
+        writeSidebar(@[threadA], NO);
+        apply(readActivities(), @"idle");
+        assert(source.sessionCount == 1 && [state isEqual:@"ready"]);
+        writeSidebar(@[], NO);
+        apply(readActivities(), @"idle");
+        assert(source.sessionCount == 0 && [state isEqual:@"idle"]);
         sqlite3_close(database);
         assert([NSFileManager.defaultManager removeItemAtURL:codexHome error:NULL]);
-        puts("OK: active turn and forms, recent chat navigation, expiry, archived and child chat exclusion");
+        puts("OK: active turn and forms, mark unread/read, archive exclusion, live precedence and stale approval reconciliation");
     }
 }

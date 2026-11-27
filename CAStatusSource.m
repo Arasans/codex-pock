@@ -1,47 +1,67 @@
 #import "CAStatusSource.h"
 #import "CAActivityStore.h"
+#import "CAApprovalRouting.h"
 #import <AppKit/AppKit.h>
 
-static BOOL hasTrackedRequests(id entries, BOOL currentFormat) {
-    if (![entries isKindOfClass:NSArray.class]) return NO;
-    for (id entry in entries) {
+typedef NS_ENUM(NSUInteger, CARequestPresence) {
+    CANoRequest, CAToolRequest, CAManualRequest
+};
+
+static CARequestPresence trackedRequests(id entries, BOOL currentFormat) {
+    CARequestPresence result = CANoRequest;
+    if (![entries isKindOfClass:NSArray.class]) return result;
+    for (NSString *entry in entries) {
         if (![entry isKindOfClass:NSString.class]) continue;
-        if (([entry hasPrefix:@"id:"] && [entry length] > 3) ||
-            (currentFormat && [entry hasPrefix:@"sha256:"] && [entry length] == 71)) return YES;
+        BOOL manual = currentFormat && [entry hasPrefix:@"manual:"];
+        NSString *key = manual ? [entry substringFromIndex:7] : entry;
+        if (([key hasPrefix:@"id:"] && key.length > 3) ||
+            (currentFormat && [key hasPrefix:@"sha256:"] && key.length == 71)) {
+            if (manual) return CAManualRequest;
+            result = CAToolRequest;
+        }
     }
-    return NO;
+    return result;
 }
 
 // A v1 random fallback could never identify a particular completed tool call.
-static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities, NSURL *requests) {
+static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities, NSURL *requests, NSURL *codexHome) {
     NSMutableArray *rows = [NSMutableArray array];
     for (NSDictionary *activity in activities) {
         NSString *thread = activity[@"thread"];
         if (![[NSUUID alloc] initWithUUIDString:thread]) continue;
         NSString *state = activity[@"state"];
-        BOOL finished = [state isEqual:@"ready"];
-        if (!finished && ![state isEqual:@"working"] && ![state isEqual:@"question"]) continue;
+        BOOL unread = [state isEqual:@"ready"];
+        if (!unread && ![state isEqual:@"working"] && ![state isEqual:@"question"]) continue;
         double observed = [activity[@"observed"] doubleValue];
         NSURL *marker = [requests URLByAppendingPathComponent:
                          [thread.lowercaseString stringByAppendingPathExtension:@"json"]];
-        NSData *data = finished ? nil : [NSData dataWithContentsOfURL:marker];
+        NSData *data = unread ? nil : [NSData dataWithContentsOfURL:marker];
         NSDictionary *record = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         if ([record isKindOfClass:NSDictionary.class] && [activity[@"turn"] length] &&
             [record[@"turn"] isEqual:activity[@"turn"]]) {
             BOOL currentFormat = [record[@"schemaVersion"] isEqual:@2];
-            if (hasTrackedRequests(record[@"permissions"], currentFormat)) state = @"permission";
-            else if (hasTrackedRequests(record[@"questions"], currentFormat)) state = @"question";
+            CARequestPresence permission = trackedRequests(record[@"permissions"], currentFormat);
+            if (permission == CAManualRequest || (permission == CAToolRequest &&
+                !CAApprovalTurnUsesAutoReview(codexHome.path, thread, activity[@"turn"], nil))) state = @"permission";
+            else if (trackedRequests(record[@"questions"], currentFormat) != CANoRequest) state = @"question";
             if ([record[@"updatedAt"] isKindOfClass:NSNumber.class])
                 observed = MAX(observed, [record[@"updatedAt"] doubleValue]);
         }
-        NSInteger priority = finished ? -1 : 0;
+        NSInteger priority = unread ? -1 : 0;
         if ([state isEqual:@"question"]) priority = 1;
         if ([state isEqual:@"permission"]) priority = 2;
         [rows addObject:@{@"thread": thread, @"label": activity[@"label"] ?: @"",
                           @"state": state, @"priority": @(priority), @"observed": @(observed)}];
     }
-    // Navigation follows creation order for UUIDv7 chat IDs, independent of changing status.
-    [rows sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"thread" ascending:YES]]];
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        BOOL aUnread = [a[@"state"] isEqual:@"ready"], bUnread = [b[@"state"] isEqual:@"ready"];
+        if (aUnread != bUnread) return aUnread ? NSOrderedDescending : NSOrderedAscending;
+        if (aUnread) {
+            NSComparisonResult recency = [b[@"observed"] compare:a[@"observed"]];
+            if (recency != NSOrderedSame) return recency;
+        }
+        return [a[@"thread"] compare:b[@"thread"]];
+    }];
     return rows;
 }
 
@@ -111,7 +131,7 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
     if (count <= 1 || delta == 0) return;
     self.selectedIndex = ((NSInteger)self.selectedIndex + delta % count + count) % count;
     self.pinnedThread = self.targetThread;
-    [self publishWithFallback:@"ready"];
+    [self publishWithFallback:@"idle"];
 }
 
 - (void)start {
@@ -133,8 +153,8 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
                 runningApplicationsWithBundleIdentifier:@"com.openai.codex"].firstObject;
             NSArray *activities = app.launchDate ?
                 [CAActivityStore activitiesAtHome:home launchDate:app.launchDate] : nil;
-            NSString *fallback = !app ? @"offline" : (activities ? @"ready" : @"unknown");
-            NSArray *rows = sessionRows(activities, requests);
+            NSString *fallback = !app ? @"offline" : (activities ? @"idle" : @"unknown");
+            NSArray *rows = sessionRows(activities, requests, home);
             dispatch_async(dispatch_get_main_queue(), ^{
                 CAStatusSource *source = weakSelf;
                 if (!source || source.generation != generation) return;

@@ -73,6 +73,9 @@ class HookSmoke(unittest.TestCase):
         with sqlite3.connect(codex_home / "thread_history_1.sqlite") as db:
             db.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_byte_offset INTEGER)")
             db.execute("INSERT INTO thread_turns VALUES (?, ?, ?)", (THREAD, TURN, offset))
+        with sqlite3.connect(codex_home / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?)", (THREAD, str(transcript)))
         return transcript
 
     def reviewer_event(self, name, transcript, tool_name="Bash", **fields):
@@ -145,10 +148,20 @@ class HookSmoke(unittest.TestCase):
                             tool_input={"command": "auto reviewed command"})
         state = self.state()
         self.assertEqual(len(state["permissions"]), 1)
+        self.assertTrue(state["permissions"][0].startswith("manual:sha256:"))
         self.assertEqual(state["questions"], ["id:question-id"])
         stored = json.dumps(state)
         self.assertNotIn("pending human marker", stored)
         self.assertNotIn("auto reviewed command", stored)
+        self.reviewer_event("PostToolUse", transcript, tool_name="OtherTool",
+                            tool_input={"arg": "pending human marker"})
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_state_database_rollout_path_fallback_handles_missing_transcript_path(self):
+        self.reviewer_fixture()
+        self.event("PermissionRequest", tool_name="Bash", transcript_path=None,
+                   tool_input={"command": "auto reviewed command"})
+        self.assertEqual(self.state()["permissions"], [])
 
     def test_user_review_keeps_permission_visible(self):
         transcript = self.reviewer_fixture(reviewer="user")
