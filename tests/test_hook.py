@@ -169,6 +169,21 @@ class HookSmoke(unittest.TestCase):
                             tool_input={"command": "human approval"})
         self.assertEqual(len(self.state()["permissions"]), 1)
 
+    def test_request_permissions_pretool_tracks_human_prompt_until_tool_returns(self):
+        transcript = self.reviewer_fixture(reviewer="user")
+        self.reviewer_event("PreToolUse", transcript, tool_name="request_permissions",
+                            tool_use_id="permission-call", tool_input={"permissions": {"network": True}})
+        self.assertEqual(self.state()["permissions"], ["id:permission-call"])
+        self.reviewer_event("PostToolUse", transcript, tool_name="request_permissions",
+                            tool_use_id="permission-call", tool_input={"permissions": {"network": True}})
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_request_permissions_pretool_does_not_mark_auto_review(self):
+        transcript = self.reviewer_fixture(reviewer="auto_review")
+        self.reviewer_event("PreToolUse", transcript, tool_name="request_permissions",
+                            tool_use_id="auto-permission-call", tool_input={"permissions": {"network": True}})
+        self.assertEqual(self.state()["permissions"], [])
+
     def test_wrong_turn_and_missing_review_data_keep_compatibility_marker(self):
         transcript = self.reviewer_fixture(transcript_turn="different-turn")
         self.reviewer_event("PermissionRequest", transcript, tool_name="Bash",
@@ -274,9 +289,13 @@ class HookSmoke(unittest.TestCase):
         self.assertEqual(after_first["hooks"]["Stop"][0]["hooks"][0]["command"], "/usr/bin/true")
         self.assertEqual(after_second["hooks"]["Stop"][0]["hooks"][0]["command"], "/usr/bin/true")
         owned = "CodexPockHook'"  # shlex quotes paths with spaces.
+        pre_tool = [entry for entry in after_second["hooks"]["PreToolUse"]
+                    if any(owned in hook.get("command", "") for hook in entry["hooks"])]
+        self.assertEqual({entry.get("matcher") for entry in pre_tool},
+                         {"^request_user_input$", "^request_permissions$"})
         for event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "PreToolUse", "Stop", "Interrupt", "SessionEnd"):
             commands = [h.get("command", "") for entry in after_second["hooks"][event] for h in entry["hooks"]]
-            self.assertEqual(sum(owned in command for command in commands), 1, event)
+            self.assertEqual(sum(owned in command for command in commands), 2 if event == "PreToolUse" else 1, event)
 
 
 if __name__ == "__main__":

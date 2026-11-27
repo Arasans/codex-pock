@@ -39,9 +39,9 @@ static NSData *ReadStdin(void) {
     return data;
 }
 
-static BOOL CAApprovalToolIsSupported(NSString *toolName) {
+static BOOL CAToolUsesTurnReviewer(NSString *toolName) {
     return [toolName isEqual:@"Bash"] || [toolName isEqual:@"apply_patch"] ||
-           [toolName hasPrefix:@"mcp__"];
+           [toolName hasPrefix:@"mcp__"] || [toolName isEqual:@"request_permissions"];
 }
 
 static NSString *InputDigestKey(NSDictionary *input, NSString *toolName) {
@@ -198,20 +198,24 @@ static void UpdateState(NSDictionary *input) {
     if ([event isEqualToString:@"UserPromptSubmit"] || [event isEqualToString:@"SessionStart"]) {
         // These events only reset state above.
     } else if ([event isEqualToString:@"PermissionRequest"]) {
-        if (!CAApprovalToolIsSupported(toolName) ||
-            !CAApprovalTurnUsesAutoReview(codexHome, threadID, turnID, StringValue(input[@"transcript_path"]))) {
+        if (![toolName isEqualToString:@"request_permissions"] &&
+            (!CAToolUsesTurnReviewer(toolName) ||
+             !CAApprovalTurnUsesAutoReview(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])))) {
             NSString *key = RequestKey(input, toolName);
-            if (!CAApprovalToolIsSupported(toolName) && key) key = [@"manual:" stringByAppendingString:key];
+            if (!CAToolUsesTurnReviewer(toolName) && key) key = [@"manual:" stringByAppendingString:key];
             AddRequest(permissions, key);
         }
     } else if ([event isEqualToString:@"PreToolUse"]) {
         if ([toolName isEqualToString:@"request_user_input"]) {
             AddRequest(questions, RequestKey(input, toolName));
+        } else if ([toolName isEqualToString:@"request_permissions"] &&
+                   !CAApprovalTurnUsesAutoReview(codexHome, threadID, turnID, StringValue(input[@"transcript_path"]))) {
+            AddRequest(permissions, RequestKey(input, toolName));
         }
     } else if ([event isEqualToString:@"PostToolUse"]) {
         NSString *requestKey = permissions.count || questions.count ? RequestKey(input, toolName) : nil;
         NSString *permissionKey = requestKey;
-        BOOL supportedTool = CAApprovalToolIsSupported(toolName);
+        BOOL supportedTool = CAToolUsesTurnReviewer(toolName);
         if (!supportedTool && permissionKey) permissionKey = [@"manual:" stringByAppendingString:permissionKey];
         BOOL removedPermission = RemoveRequest(permissions, permissionKey);
         if (!removedPermission && !supportedTool) removedPermission = RemoveRequest(permissions, requestKey);

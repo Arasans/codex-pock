@@ -145,6 +145,30 @@ static BOOL CAAttachReadOnlyDatabase(sqlite3 *database, NSURL *url, NSString *sc
     return result == SQLITE_DONE;
 }
 
+// A Guardian thread can serve more than one review. Match only its latest turn.
+static BOOL CAHasActiveGuardianReview(sqlite3 *history, NSString *turn) {
+    if (!history || turn.length == 0) return NO;
+    static const char *sql =
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM guardian_state.threads AS guardian"
+        "  JOIN thread_turns AS child_turn ON child_turn.thread_id = guardian.id"
+        "  WHERE CASE WHEN json_valid(guardian.source)"
+        "             THEN json_extract(guardian.source, '$.subagent.other') END = 'guardian'"
+        "    AND child_turn.root_turn_id = ?1 AND child_turn.status = 'inProgress'"
+        "    AND NOT EXISTS ("
+        "      SELECT 1 FROM thread_turns AS newer"
+        "      WHERE newer.thread_id = child_turn.thread_id"
+        "        AND newer.rollout_ordinal > child_turn.rollout_ordinal"
+        "    )"
+        ")";
+    sqlite3_stmt *statement = NULL;
+    if (sqlite3_prepare_v2(history, sql, -1, &statement, NULL) != SQLITE_OK) return NO;
+    sqlite3_bind_text(statement, 1, turn.UTF8String, -1, SQLITE_TRANSIENT);
+    BOOL active = sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement, 0) == 1;
+    sqlite3_finalize(statement);
+    return active;
+}
+
 // The sidebar keeps its own per-sign-in, per-host unread set. Durable receipts can outlive this set.
 static NSDictionary *CASidebarUnreadScopes(NSURL *codexHome) {
     NSURL *url = [codexHome URLByAppendingPathComponent:@".codex-global-state.json"];
@@ -290,6 +314,8 @@ static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSStr
     NSURL *historyURL = [codexHome URLByAppendingPathComponent:@"thread_history_1.sqlite" isDirectory:NO];
     sqlite3 *activeDatabase = CAOpenReadOnlyDatabase(activeURL);
     sqlite3 *historyDatabase = CAOpenReadOnlyDatabase(historyURL);
+    NSURL *stateURL = [codexHome URLByAppendingPathComponent:@"state_5.sqlite" isDirectory:NO];
+    BOOL hasGuardianState = historyDatabase && CAAttachReadOnlyDatabase(historyDatabase, stateURL, @"guardian_state");
     if (!activeDatabase) {
         if (historyDatabase) sqlite3_close(historyDatabase);
         return nil;
@@ -313,6 +339,7 @@ static BOOL CAReadOutstandingQuestion(sqlite3 *database, NSString *thread, NSStr
                 @"thread": thread,
                 @"turn": hasCurrentTurn ? turn : @"",
                 @"state": hasCurrentTurn && hasQuestion ? @"question" : @"working",
+                @"autoReview": @(hasCurrentTurn && hasGuardianState && CAHasActiveGuardianReview(historyDatabase, turn)),
                 @"observed": @((double)observedMilliseconds / 1000.0)
             } mutableCopy];
             NSString *label = CAReadThreadLabel(activeDatabase, thread);

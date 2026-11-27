@@ -36,6 +36,11 @@ int main(void) {
         assert([state isEqual:@"working"] && [source.targetThread isEqual:threadA]);
         apply(@[b, a], @"ready");
         assert([source.targetThread isEqual:threadB] && source.sessionCount == 2 && source.selectedIndex == 1);
+        a[@"autoReview"] = @YES;
+        apply(@[a], @"idle");
+        assert([state isEqual:@"reviewing"]);
+        apply(@[a,b], @"idle");
+        assert([state isEqual:@"question"] && source.attentionCount == 0);
         NSURL *marker = [requests URLByAppendingPathComponent:[threadA stringByAppendingPathExtension:@"json"]];
         NSMutableDictionary *permission = [@{@"turn":turnA, @"permissions":@[@"fallback:Bash:old"], @"questions":@[]} mutableCopy];
         void (^writeMarker)(void) = ^{
@@ -52,6 +57,7 @@ int main(void) {
         writeMarker();
         apply(@[a, b], @"ready");
         assert([state isEqual:@"permission"] && [source.targetThread isEqual:threadA] && source.attentionCount == 1);
+        [a removeObjectForKey:@"autoReview"];
         [source cycleBy:-1];
         assert([source.targetThread isEqual:threadB] && [state isEqual:@"question"] && source.attentionCount == 1);
         a[@"observed"] = @90;

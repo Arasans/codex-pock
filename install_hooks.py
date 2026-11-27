@@ -19,7 +19,7 @@ EVENTS = {
     "UserPromptSubmit": None,
     "PermissionRequest": None,
     "PostToolUse": None,
-    "PreToolUse": "^request_user_input$",
+    "PreToolUse": ("^request_user_input$", "^request_permissions$"),
     "Stop": None,
     "Interrupt": None,
     "SessionEnd": None,
@@ -128,12 +128,13 @@ def install(args: argparse.Namespace) -> None:
         config = dict(config)
         config["hooks"] = hooks
         remove_widget_hooks(hooks, command)
-        for event, matcher in EVENTS.items():
+        for event, matchers in EVENTS.items():
             handler = {"type": "command", "command": command, "timeout": 2}
-            entry = {"hooks": [handler]}
-            if matcher is not None:
-                entry["matcher"] = matcher
-            hooks.setdefault(event, []).append(entry)
+            for matcher in matchers or (None,):
+                entry = {"hooks": [handler]}
+                if matcher is not None:
+                    entry["matcher"] = matcher
+                hooks.setdefault(event, []).append(entry)
 
         fd, temp_name = tempfile.mkstemp(prefix=".CodexPockHook.", dir=support_dir)
         try:

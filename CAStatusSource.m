@@ -1,6 +1,7 @@
 #import "CAStatusSource.h"
 #import "CAActivityStore.h"
 #import "CAApprovalRouting.h"
+#import "CAPreferences.h"
 #import <AppKit/AppKit.h>
 
 typedef NS_ENUM(NSUInteger, CARequestPresence) {
@@ -47,9 +48,11 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
             if ([record[@"updatedAt"] isKindOfClass:NSNumber.class])
                 observed = MAX(observed, [record[@"updatedAt"] doubleValue]);
         }
+        if ([state isEqual:@"working"] && [activity[@"autoReview"] boolValue]) state = @"reviewing";
         NSInteger priority = unread ? -1 : 0;
-        if ([state isEqual:@"question"]) priority = 1;
-        if ([state isEqual:@"permission"]) priority = 2;
+        if ([state isEqual:@"reviewing"]) priority = 1;
+        if ([state isEqual:@"question"]) priority = 2;
+        if ([state isEqual:@"permission"]) priority = 3;
         [rows addObject:@{@"thread": thread, @"label": activity[@"label"] ?: @"",
                           @"state": state, @"priority": @(priority), @"observed": @(observed)}];
     }
@@ -72,6 +75,11 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
 @property (nonatomic, copy) NSArray *lastPresentation;
 @property (nonatomic) NSUInteger selectedIndex;
 @property (nonatomic, strong) dispatch_source_t timer;
+@property (nonatomic, strong) dispatch_source_t cycleTimer;
+@property (nonatomic, strong) id preferencesObserver;
+@property (nonatomic) NSInteger pollInterval;
+@property (nonatomic) NSInteger cycleInterval;
+@property (nonatomic) BOOL autoCycle;
 @property (nonatomic) NSUInteger generation;
 @end
 
@@ -92,7 +100,7 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
 - (NSUInteger)attentionCount {
     NSUInteger count = 0;
     for (NSDictionary *row in self.sessions)
-        if ([row[@"priority"] integerValue] > 0 && ![row[@"thread"] isEqual:self.targetThread]) ++count;
+        if ([row[@"priority"] integerValue] >= 2 && ![row[@"thread"] isEqual:self.targetThread]) ++count;
     return count;
 }
 
@@ -124,6 +132,7 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
         self.selectedIndex = best;
     }
     [self publishWithFallback:fallback];
+    if ([self shouldCycle] != (self.cycleTimer != nil)) [self restartCycleTimer];
 }
 
 - (void)cycleBy:(NSInteger)delta {
@@ -132,10 +141,53 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
     self.selectedIndex = ((NSInteger)self.selectedIndex + delta % count + count) % count;
     self.pinnedThread = self.targetThread;
     [self publishWithFallback:@"idle"];
+    [self restartCycleTimer];
+}
+
+- (BOOL)shouldCycle {
+    return self.timer && self.autoCycle && self.sessionCount > 1;
+}
+
+- (void)restartCycleTimer {
+    if (![self shouldCycle]) {
+        if (self.cycleTimer) dispatch_source_cancel(self.cycleTimer);
+        self.cycleTimer = nil;
+        return;
+    }
+    if (!self.cycleTimer) {
+        self.cycleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(self.cycleTimer, ^{ [weakSelf cycleBy:1]; });
+        dispatch_resume(self.cycleTimer);
+    }
+    // A swipe or a timed advance starts a full dwell period on the new chat.
+    dispatch_source_set_timer(self.cycleTimer, dispatch_time(DISPATCH_TIME_NOW, self.cycleInterval * NSEC_PER_SEC),
+                              DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
+}
+
+- (void)preferencesChanged {
+    NSInteger pollInterval = MAX(1, CAPollInterval());
+    NSInteger cycleInterval = MAX(1, CACycleInterval());
+    BOOL autoCycle = CAAutoCycle();
+    if (pollInterval != self.pollInterval) {
+        self.pollInterval = pollInterval;
+        if (self.timer) dispatch_source_set_timer(self.timer, dispatch_time(DISPATCH_TIME_NOW, pollInterval * NSEC_PER_SEC),
+                                                 pollInterval * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+    }
+    if (cycleInterval != self.cycleInterval || autoCycle != self.autoCycle) {
+        self.cycleInterval = cycleInterval;
+        self.autoCycle = autoCycle;
+        [self restartCycleTimer];
+    }
 }
 
 - (void)start {
     if (self.timer) return;
+    __weak typeof(self) weakSelf = self;
+    self.preferencesObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:CAPreferencesDidChangeNotification object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(NSNotification *note) { [weakSelf preferencesChanged]; }];
+    [self preferencesChanged];
     NSUInteger generation = ++_generation;
     NSString *path = NSProcessInfo.processInfo.environment[@"CODEX_HOME"];
     NSURL *home = [path isAbsolutePath] ? [NSURL fileURLWithPath:path isDirectory:YES] :
@@ -145,8 +197,7 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
     NSURL *requests = [support URLByAppendingPathComponent:@"CodexPock/requests"];
     dispatch_queue_t queue = dispatch_queue_create("local.arasans.pock.codex.status", DISPATCH_QUEUE_SERIAL);
     self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-    dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
-    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, self.pollInterval * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(self.timer, ^{
         @autoreleasepool {
             NSRunningApplication *app = [NSRunningApplication
@@ -169,6 +220,10 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
     ++_generation;
     if (self.timer) dispatch_source_cancel(self.timer);
     self.timer = nil;
+    if (self.cycleTimer) dispatch_source_cancel(self.cycleTimer);
+    self.cycleTimer = nil;
+    if (self.preferencesObserver) [NSNotificationCenter.defaultCenter removeObserver:self.preferencesObserver];
+    self.preferencesObserver = nil;
     self.lastPresentation = nil;
     self.sessions = nil;
     self.pinnedThread = nil;
@@ -177,5 +232,7 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
 
 - (void)dealloc {
     if (_timer) dispatch_source_cancel(_timer);
+    if (_cycleTimer) dispatch_source_cancel(_cycleTimer);
+    if (_preferencesObserver) [NSNotificationCenter.defaultCenter removeObserver:_preferencesObserver];
 }
 @end

@@ -22,7 +22,7 @@ xcrun clang \
   -fmodules-cache-path="$OUT_DIR/ModuleCache" \
   -I"$SOURCE_DIR" \
   -bundle \
-  "$SOURCE_DIR/CodexAgentWidget.m" "$SOURCE_DIR/CAStatusSource.m" "$SOURCE_DIR/CAActivityStore.m" \
+  "$SOURCE_DIR/CodexAgentWidget.m" "$SOURCE_DIR/CAPreferences.m" "$SOURCE_DIR/CACodexPreferencesController.m" "$SOURCE_DIR/CAStatusSource.m" "$SOURCE_DIR/CAActivityStore.m" \
   -framework AppKit -framework QuartzCore \
   -lsqlite3 \
   -Wl,-undefined,dynamic_lookup \

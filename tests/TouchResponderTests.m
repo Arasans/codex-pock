@@ -34,11 +34,12 @@
 
 @interface TestStatusButton : CodexStatusButton
 @property (nonatomic) NSUInteger openedCount;
+@property (nonatomic, copy) NSString *openedThread;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *cycles;
 @end
 
 @implementation TestStatusButton
-- (void)openCodexForSelectedSession { ++self.openedCount; }
+- (void)openCodexForThread:(NSString *)thread { self.openedThread = thread; ++self.openedCount; }
 - (void)cycleSessionBy:(NSInteger)delta { [self.cycles addObject:@(delta)]; }
 @end
 
@@ -88,8 +89,11 @@ int main(void) {
         [host addSubview:button];
 
         MockTouch *touch = Touch(@"one", NSMakePoint(30, 15), NSTouchPhaseBegan);
+        [button.statusSource setValue:@[@{@"thread": @"first"}] forKey:@"sessions"];
         Begin(button, touch);
+        [button.statusSource setValue:@[@{@"thread": @"second"}] forKey:@"sessions"];
         End(button, touch, NSMakePoint(32, 16));
+        assert([button.openedThread isEqual:@"first"]);
         assert(button.openedCount == 1 && button.cycles.count == 0);
 
         touch = Touch(@"two", NSMakePoint(140, 15), NSTouchPhaseBegan);

@@ -1,5 +1,6 @@
 #import "CodexAgentWidget.h"
 #import "CAStatusSource.h"
+#import "CAPreferences.h"
 #import "CodexSwipeGesture.h"
 #import <QuartzCore/QuartzCore.h>
 #import <os/log.h>
@@ -14,14 +15,6 @@ static os_log_t CodexTouchBarGestureLog(void) {
     return log;
 }
 
-static NSColor *CodexStatusColor(NSString *state) {
-    if ([state isEqualToString:@"working"]) return [NSColor colorWithSRGBRed:0.30 green:0.70 blue:1.00 alpha:1.0];
-    if ([state isEqualToString:@"ready"]) return [NSColor colorWithSRGBRed:0.32 green:0.90 blue:0.58 alpha:1.0];
-    if ([state isEqualToString:@"question"]) return [NSColor colorWithSRGBRed:1.00 green:0.72 blue:0.30 alpha:1.0];
-    if ([state isEqualToString:@"permission"]) return [NSColor colorWithSRGBRed:1.00 green:0.82 blue:0.28 alpha:1.0];
-    return [NSColor colorWithSRGBRed:0.66 green:0.70 blue:0.76 alpha:1.0];
-}
-
 @interface CodexStatusButton : NSButton
 @property (nonatomic, copy) NSString *activityState;
 @property (nonatomic, copy) NSString *statusLabel;
@@ -29,8 +22,9 @@ static NSColor *CodexStatusColor(NSString *state) {
 @property (nonatomic, strong) NSColor *statusColor;
 @property (nonatomic) BOOL suppressButtonAction;
 @property (nonatomic, strong) id directTouchIdentity;
+@property (nonatomic, copy) NSString *touchThread;
 @property (nonatomic) CodexTouchGesture directTouchGesture;
-- (void)openCodexForSelectedSession;
+- (void)openCodexForThread:(NSString *)thread;
 - (void)cycleSessionBy:(NSInteger)delta;
 @end
 
@@ -47,13 +41,13 @@ static NSColor *CodexStatusColor(NSString *state) {
     self.imagePosition = NSImageLeft;
     self.imageHugsTitle = YES;
     self.wantsLayer = YES;
-    self.image = [self dotImageWithColor:CodexStatusColor(CodexWidgetUnknownState)];
+    self.image = [self dotImageWithColor:CAStatusColor(CodexWidgetUnknownState)];
     self.target = self;
     self.action = @selector(openCodex:);
     self.allowedTouchTypes = NSTouchTypeMaskDirect;
     self.activityState = CodexWidgetUnknownState;
     self.statusLabel = @"Unknown";
-    self.statusColor = CodexStatusColor(self.activityState);
+    self.statusColor = CAStatusColor(self.activityState);
     __weak typeof(self) weakSelf = self;
     self.statusSource = [[CAStatusSource alloc] initWithUpdate:^(NSString *state) {
         [weakSelf applyState:state];
@@ -62,6 +56,8 @@ static NSColor *CodexStatusColor(NSString *state) {
                                                        selector:@selector(accessibilityDisplayOptionsChanged:)
                                                            name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
                                                          object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(preferencesChanged:)
+                                                 name:CAPreferencesDidChangeNotification object:nil];
     [self.statusSource start];
     [self applyState:CodexWidgetUnknownState];
     return self;
@@ -104,6 +100,14 @@ static NSColor *CodexStatusColor(NSString *state) {
     return prefix.length ? [prefix stringByAppendingString:@"…"] : @"…";
 }
 
+- (void)preferencesChanged:(NSNotification *)notification {
+    NSColor *color = CAStatusColor(self.activityState);
+    if (![color isEqual:self.statusColor]) {
+        self.statusColor = color;
+        self.image = [self dotImageWithColor:color];
+    }
+}
+
 - (void)accessibilityDisplayOptionsChanged:(NSNotification *)notification {
     (void)notification;
     [self applyState:self.activityState];
@@ -119,12 +123,13 @@ static NSColor *CodexStatusColor(NSString *state) {
         @"ready": @"Ready",
         @"idle": @"No unread",
         @"question": @"Question",
-        @"permission": @"Permission needed",
+        @"permission": @"Needs approval",
+        @"reviewing": @"Auto-review",
         @"offline": @"Offline",
         @"unknown": @"Unknown"
     };
     self.statusLabel = labels[normalized] ?: labels[CodexWidgetUnknownState];
-    self.statusColor = CodexStatusColor(normalized);
+    self.statusColor = CAStatusColor(normalized);
     self.image = [self dotImageWithColor:self.statusColor];
 
     [self showSessionAtIndex:self.statusSource.selectedIndex total:self.statusSource.sessionCount attention:self.statusSource.attentionCount label:self.statusSource.sessionLabel];
@@ -201,6 +206,7 @@ static NSColor *CodexStatusColor(NSString *state) {
     }
     NSTouch *touch = touches.anyObject;
     self.directTouchIdentity = touch.identity;
+    self.touchThread = self.statusSource.targetThread;
     CodexTouchGestureBegin(&_directTouchGesture, [touch locationInView:self.superview]);
     os_log_debug(CodexTouchBarGestureLog(), "touch begin event=%ld", (long)event.type);
     [super touchesBeganWithEvent:event];
@@ -232,7 +238,7 @@ static NSColor *CodexStatusColor(NSString *state) {
     [super touchesEndedWithEvent:event];
     self.directTouchIdentity = nil;
     if (delta != 0) [self cycleSessionBy:delta];
-    else if (result == CodexTouchGestureTap) [self openCodexForSelectedSession];
+    else if (result == CodexTouchGestureTap) [self openCodexForThread:self.touchThread];
     dispatch_async(dispatch_get_main_queue(), ^{ self.suppressButtonAction = NO; });
 }
 
@@ -264,15 +270,14 @@ static NSColor *CodexStatusColor(NSString *state) {
 - (void)openCodex:(id)sender {
     (void)sender;
     if (self.directTouchGesture.active || self.suppressButtonAction) return;
-    [self openCodexForSelectedSession];
+    [self openCodexForThread:self.statusSource.targetThread];
 }
 
-- (void)openCodexForSelectedSession {
+- (void)openCodexForThread:(NSString *)thread {
     NSString *bundleID = @"com.openai.codex";
     NSURL *appURL = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundleID];
     if (!appURL) return;
 
-    NSString *thread = self.statusSource.targetThread;
     NSRegularExpression *uuid = [NSRegularExpression regularExpressionWithPattern:@"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" options:0 error:nil];
     BOOL isUUID = thread.length > 0 && [uuid numberOfMatchesInString:thread options:0 range:NSMakeRange(0, thread.length)] == 1;
     NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
