@@ -67,6 +67,20 @@ int main(void) {
         assert(([states() isEqual:@[@"permission", @"working"]])); // Still waiting for edit.
         RunSQL(history, [NSString stringWithFormat:@"INSERT INTO thread_items VALUES('%@','%@','edit','fileChange','{\"status\":\"declined\"}')", human,humanTurn]);
         assert(([states() isEqual:@[@"working", @"working"]]));
+        // The sidebar may see a live chat before thread_history has indexed its new turn.
+        NSDictionary *unindexed = @{@"thread":human, @"turn":@"", @"state":@"working"};
+        saveMarker(chats[0], @[@"manual:id:new-prompt"]);
+        NSURL *rollout = [home URLByAppendingPathComponent:[human stringByAppendingPathExtension:@"jsonl"]];
+        NSString *start = [NSString stringWithFormat:@"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"%@\"}}\n", humanTurn];
+        assert([start writeToURL:rollout atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+        NSArray *(^laggedStates)(void) = ^{ return [sessionRows(@[unindexed, chats[1]], home, home) valueForKey:@"state"]; };
+        assert(([laggedStates() isEqual:@[@"permission", @"working"]]));
+        NSString *end = [start stringByReplacingOccurrencesOfString:@"task_started" withString:@"turn_aborted"];
+        assert([[start stringByAppendingString:end] writeToURL:rollout atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+        assert(([laggedStates() isEqual:@[@"working", @"working"]]));
+        NSString *next = [start stringByReplacingOccurrencesOfString:humanTurn withString:NSUUID.UUID.UUIDString];
+        assert([[start stringByAppendingString:next] writeToURL:rollout atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+        assert(([laggedStates() isEqual:@[@"working", @"working"]]));
         sqlite3_close(history);
         sqlite3_close(catalog);
         assert([NSFileManager.defaultManager removeItemAtURL:home error:NULL]);

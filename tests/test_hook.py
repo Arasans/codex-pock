@@ -169,11 +169,32 @@ class HookSmoke(unittest.TestCase):
                             tool_input={"command": "human approval"})
         self.assertEqual(len(self.state()["permissions"]), 1)
 
+    def test_human_routing_survives_private_hook_transcript_path(self):
+        transcript = self.reviewer_fixture(reviewer="user")
+        with sqlite3.connect(self.home / ".codex" / "state_5.sqlite") as state:
+            state.execute("DELETE FROM threads")
+        event = {"tool_use_id": "a-call", "tool_input": {"command": "test"}}
+        self.reviewer_event("PermissionRequest", transcript, **event)
+        self.reviewer_event("PermissionRequest", transcript, **event)
+        self.assertEqual(self.state()["permissions"], ["manual:id:a-call"])
+        self.reviewer_event("PostToolUse", transcript, **event)
+        self.assertEqual(self.state()["permissions"], [])
+
+    def test_permission_arrives_before_turn_index(self):
+        transcript = self.reviewer_fixture(reviewer="user")
+        with sqlite3.connect(self.home / ".codex" / "thread_history_1.sqlite") as history:
+            history.execute("DELETE FROM thread_turns")
+        event = {"tool_use_id": "pending", "tool_input": {"command": "test"}}
+        self.reviewer_event("PermissionRequest", transcript, **event)
+        self.assertEqual(self.state()["permissions"], ["manual:id:pending"])
+        self.reviewer_event("PostToolUse", transcript, **event)
+        self.assertEqual(self.state()["permissions"], [])
+
     def test_request_permissions_pretool_tracks_human_prompt_until_tool_returns(self):
         transcript = self.reviewer_fixture(reviewer="user")
         self.reviewer_event("PreToolUse", transcript, tool_name="request_permissions",
                             tool_use_id="permission-call", tool_input={"permissions": {"network": True}})
-        self.assertEqual(self.state()["permissions"], ["id:permission-call"])
+        self.assertEqual(self.state()["permissions"], ["manual:id:permission-call"])
         self.reviewer_event("PostToolUse", transcript, tool_name="request_permissions",
                             tool_use_id="permission-call", tool_input={"permissions": {"network": True}})
         self.assertEqual(self.state()["permissions"], [])

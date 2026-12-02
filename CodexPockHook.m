@@ -73,7 +73,9 @@ static NSString *RequestKey(NSDictionary *input, NSString *toolName) {
 
 static void AddRequest(NSMutableArray<NSString *> *requests, NSString *key) {
     if (!key) return;
-    if ([key hasPrefix:@"id:"] && [requests containsObject:key]) return;
+    if ([key hasPrefix:@"manual:id:"]) [requests removeObject:[key substringFromIndex:7]];
+    if ([key hasPrefix:@"id:"] && [requests containsObject:[@"manual:" stringByAppendingString:key]]) return;
+    if (([key hasPrefix:@"id:"] || [key hasPrefix:@"manual:id:"]) && [requests containsObject:key]) return;
     [requests addObject:key];
 }
 
@@ -82,6 +84,10 @@ static BOOL RemoveRequest(NSMutableArray<NSString *> *requests, NSString *key) {
     if (index == NSNotFound) return NO;
     [requests removeObjectAtIndex:index];
     return YES;
+}
+
+static BOOL RemovePermission(NSMutableArray *requests, NSString *key) {
+    return key && (RemoveRequest(requests, [@"manual:" stringByAppendingString:key]) || RemoveRequest(requests, key));
 }
 
 static NSArray<NSString *> *LegacyIDRequests(id value) {
@@ -197,34 +203,25 @@ static void UpdateState(NSDictionary *input) {
 
     if ([event isEqualToString:@"UserPromptSubmit"] || [event isEqualToString:@"SessionStart"]) {
         // These events only reset state above.
-    } else if ([event isEqualToString:@"PermissionRequest"]) {
-        if (![toolName isEqualToString:@"request_permissions"] &&
-            (!CAToolUsesTurnReviewer(toolName) ||
-             ![CAApprovalTurnReviewer(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])) isEqual:@"auto_review"])) {
-            NSString *key = RequestKey(input, toolName);
-            if (!CAToolUsesTurnReviewer(toolName) && key) key = [@"manual:" stringByAppendingString:key];
+    } else if (([event isEqual:@"PermissionRequest"] && ![toolName isEqual:@"request_permissions"]) ||
+               ([event isEqual:@"PreToolUse"] && [toolName isEqual:@"request_permissions"])) {
+        NSString *reviewer = CAToolUsesTurnReviewer(toolName) ?
+            CAApprovalTurnReviewer(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])) : @"user";
+        NSString *key = RequestKey(input, toolName);
+        if (key && ![reviewer isEqual:@"auto_review"]) {
+            // The hook can see a transcript path the widget's local catalog has not indexed yet.
+            if ([reviewer isEqual:@"user"]) key = [@"manual:" stringByAppendingString:key];
             AddRequest(permissions, key);
         }
-    } else if ([event isEqualToString:@"PreToolUse"]) {
-        if ([toolName isEqualToString:@"request_user_input"]) {
-            AddRequest(questions, RequestKey(input, toolName));
-        } else if ([toolName isEqualToString:@"request_permissions"] &&
-                   ![CAApprovalTurnReviewer(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])) isEqual:@"auto_review"]) {
-            AddRequest(permissions, RequestKey(input, toolName));
-        }
+    } else if ([event isEqual:@"PreToolUse"] && [toolName isEqual:@"request_user_input"]) {
+        AddRequest(questions, RequestKey(input, toolName));
     } else if ([event isEqualToString:@"PostToolUse"]) {
         NSString *requestKey = permissions.count || questions.count ? RequestKey(input, toolName) : nil;
-        NSString *permissionKey = requestKey;
-        BOOL supportedTool = CAToolUsesTurnReviewer(toolName);
-        if (!supportedTool && permissionKey) permissionKey = [@"manual:" stringByAppendingString:permissionKey];
-        BOOL removedPermission = RemoveRequest(permissions, permissionKey);
-        if (!removedPermission && !supportedTool) removedPermission = RemoveRequest(permissions, requestKey);
+        BOOL removedPermission = RemovePermission(permissions, requestKey);
         BOOL removedQuestion = RemoveRequest(questions, requestKey);
         if (requestKey && [requestKey hasPrefix:@"id:"]) {
             NSString *digestKey = InputDigestKey(input, toolName);
-            NSString *permissionDigestKey = supportedTool || !digestKey ? digestKey : [@"manual:" stringByAppendingString:digestKey];
-            if (!removedPermission) removedPermission = RemoveRequest(permissions, permissionDigestKey);
-            if (!removedPermission && !supportedTool) removedPermission = RemoveRequest(permissions, digestKey);
+            if (!removedPermission) removedPermission = RemovePermission(permissions, digestKey);
             if (!removedQuestion) removedQuestion = RemoveRequest(questions, digestKey);
         }
         if (!removedPermission && !removedQuestion && ![state[@"_migrated"] boolValue]) {

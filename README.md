@@ -81,7 +81,7 @@ Every detected active local chat stays in the list, along with all unread, unarc
 
 Swiping keeps your selection while that chat remains in the list. Both directions wrap around. When the selected chat leaves the list, the widget prioritizes permission requests, then questions, automatic reviews, ongoing work, and unread chats. Within a priority it prefers the most recently observed activity.
 
-A human-routed request shows **Needs approval** on its own chat. For tools that support automatic review, the widget waits for the current turn to identify the reviewer. It can find that setting after large instruction records. A request with a matching tool ID clears as soon as the local index shows the command is running with a process ID or the tool has finished. Other requests clear on the matching tool result or at turn end. [Codex auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+A human-routed request shows **Needs approval** on its own chat. The hook remembers a confirmed human reviewer even when the widget cannot yet look up the transcript. If the turn index lags, the widget checks that the same turn is still active before showing the request. For tools that support automatic review, the widget waits for the current turn to identify the reviewer. It can find that setting after large instruction records. A request with a matching tool ID clears as soon as the local index shows the command is running with a process ID or the tool has finished. Other requests clear on the matching tool result or at turn end. [Codex auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
 ## Compatibility and privacy
 
@@ -89,7 +89,7 @@ The widget and hook are universal binaries for Apple silicon and Intel. The widg
 
 The widget reads local Codex SQLite databases in read-only mode to identify active turns, unread chats, matching display titles, unanswered interactive forms, and archive state. Request markers are matched by exact session and turn. Reviewer checks use only bounded current-turn transcript data and the local state database as a fallback. The hook stores turn IDs and request fingerprints under `~/Library/Application Support/CodexPock/requests/`; it does not save prompts, answers, or raw tool arguments. Neither component sends activity to a server.
 
-Status detection depends on Codex’s local storage format, readable reviewer metadata when available, and hook events. It recognizes native interactive questions in active local turns. Plain-text questions and web-only chats are outside that scope. When the desktop has multiple saved identities and its active account cannot be determined, the widget omits unread results. A delayed turn index can leave an active chat on **Working** until the current turn and its status are available.
+Status detection depends on Codex’s local storage format, readable reviewer metadata when available, and hook events. It recognizes native interactive questions in active local turns. Plain-text questions and web-only chats are outside that scope. Some native app and connector prompts do not produce a supported hook. A chat can still show **Working** while one of those prompts is open. When the desktop has multiple saved identities and its active account cannot be determined, the widget omits unread results. A delayed turn index can leave an active chat on **Working** until the current turn and its status are available.
 
 ## Troubleshooting
 

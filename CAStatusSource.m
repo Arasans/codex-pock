@@ -64,6 +64,26 @@ static void removeResolvedPermissionIDs(NSMutableArray *permissions, BOOL curren
     sqlite3_close(db);
 }
 
+// A human request can precede the turn index. Verify the latest lifecycle event in this chat's rollout.
+static BOOL CAUnindexedManualTurnIsActive(NSURL *home, NSString *thread, NSString *turn) {
+    NSString *path = CAApprovalRolloutPath(home.path, thread);
+    __block BOOL active = NO;
+    CAReadRolloutLines(path, -1, ^BOOL(const uint8_t *line, NSUInteger length) {
+        if (!memmem(line, length, "\"task_started\"", sizeof("\"task_started\"") - 1) &&
+            !memmem(line, length, "\"task_complete\"", sizeof("\"task_complete\"") - 1) &&
+            !memmem(line, length, "\"turn_aborted\"", sizeof("\"turn_aborted\"") - 1)) return NO;
+        id record = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:length] options:0 error:NULL];
+        if (![record isKindOfClass:NSDictionary.class] || ![record[@"type"] isEqual:@"event_msg"]) return NO;
+        id payload = record[@"payload"];
+        if (![payload isKindOfClass:NSDictionary.class]) return NO;
+        if ([payload[@"type"] isEqual:@"task_started"]) active = [payload[@"turn_id"] isEqual:turn];
+        else if (([payload[@"type"] isEqual:@"task_complete"] || [payload[@"type"] isEqual:@"turn_aborted"]) &&
+                 (!payload[@"turn_id"] || [payload[@"turn_id"] isEqual:turn])) active = NO;
+        return NO;
+    });
+    return active;
+}
+
 // A v1 random fallback could never identify a particular completed tool call.
 static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities, NSURL *requests, NSURL *codexHome) {
     NSMutableArray *rows = [NSMutableArray array];
@@ -78,15 +98,20 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
                          [thread.lowercaseString stringByAppendingPathExtension:@"json"]];
         NSData *data = unread ? nil : [NSData dataWithContentsOfURL:marker];
         NSDictionary *record = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-        if ([record isKindOfClass:NSDictionary.class] && [activity[@"turn"] length] &&
-            [record[@"turn"] isEqual:activity[@"turn"]]) {
-            BOOL currentFormat = [record[@"schemaVersion"] isEqual:@2];
+        if (![record isKindOfClass:NSDictionary.class]) record = nil;
+        BOOL currentFormat = [record[@"schemaVersion"] isEqual:@2];
+        NSString *turn = [record[@"turn"] isKindOfClass:NSString.class] ? record[@"turn"] : nil;
+        BOOL currentTurn = turn.length && [activity[@"turn"] isEqual:turn];
+        if (!currentTurn && turn.length && ![activity[@"turn"] length] && codexHome.isFileURL &&
+            trackedRequests(record[@"permissions"], currentFormat) == CAManualRequest)
+            currentTurn = CAUnindexedManualTurnIsActive(codexHome, thread, turn);
+        if (currentTurn) {
             NSMutableArray *permissions = [record[@"permissions"] isKindOfClass:NSArray.class] ?
                 [record[@"permissions"] mutableCopy] : [NSMutableArray array];
-            removeResolvedPermissionIDs(permissions, currentFormat, codexHome.path, thread, activity[@"turn"]);
+            removeResolvedPermissionIDs(permissions, currentFormat, codexHome.path, thread, turn);
             CARequestPresence permission = trackedRequests(permissions, currentFormat);
             if (permission == CAManualRequest || (permission == CAToolRequest &&
-                [CAApprovalTurnReviewer(codexHome.path, thread, activity[@"turn"], nil) isEqual:@"user"])) state = @"permission";
+                [CAApprovalTurnReviewer(codexHome.path, thread, turn, nil) isEqual:@"user"])) state = @"permission";
             else if (trackedRequests(record[@"questions"], currentFormat) != CANoRequest) state = @"question";
             if ([record[@"updatedAt"] isKindOfClass:NSNumber.class])
                 observed = MAX(observed, [record[@"updatedAt"] doubleValue]);
