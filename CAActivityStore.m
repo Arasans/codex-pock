@@ -169,8 +169,34 @@ static BOOL CAHasActiveGuardianReview(sqlite3 *history, NSString *turn) {
     return active;
 }
 
-// The sidebar keeps its own per-sign-in, per-host unread set. Durable receipts can outlive this set.
+static NSDictionary *CAUnreadScopes(id state) {
+    if (![state isKindOfClass:NSDictionary.class] || ![state[@"version"] isEqual:@1] ||
+        ![state[@"unreadByIdentity"] isKindOfClass:NSDictionary.class]) return nil;
+    return state[@"unreadByIdentity"];
+}
+
 static NSDictionary *CASidebarUnreadScopes(NSURL *codexHome) {
+    NSURL *store = [codexHome URLByAppendingPathComponent:@".codex-global-state.sqlite"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:store.path]) {
+        sqlite3 *db = CAOpenReadOnlyDatabase(store);
+        if (!db) return nil;
+        sqlite3_stmt *statement = NULL;
+        NSDictionary *scopes = nil;
+        const char *sql = "SELECT value FROM settings WHERE scope='global' AND key='electron-thread-read-state-v1'";
+        if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
+            int result = sqlite3_step(statement);
+            if (result == SQLITE_DONE) scopes = @{};
+            if (result == SQLITE_ROW) {
+                NSData *data = [CAStringColumn(statement, 0) dataUsingEncoding:NSUTF8StringEncoding];
+                if (data) scopes = CAUnreadScopes([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+            }
+        }
+        sqlite3_finalize(statement);
+        sqlite3_close(db);
+        return scopes;
+    }
+
+    // Before the SQLite migration, Codex saved this setting in its global JSON file.
     NSURL *url = [codexHome URLByAppendingPathComponent:@".codex-global-state.json"];
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:NULL];
     if (!attributes) return nil;
@@ -182,11 +208,8 @@ static NSDictionary *CASidebarUnreadScopes(NSURL *codexHome) {
         NSData *data = [NSData dataWithContentsOfURL:url];
         id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         if (![root isKindOfClass:NSDictionary.class]) return nil;
-        id state = root[@"electron-thread-read-state-v1"];
-        if (![state isKindOfClass:NSDictionary.class] || ![state[@"version"] isEqual:@1] ||
-            ![state[@"unreadByIdentity"] isKindOfClass:NSDictionary.class]) return nil;
+        scopes = CAUnreadScopes(root[@"electron-thread-read-state-v1"]);
         previousSignature = signature;
-        scopes = state[@"unreadByIdentity"];
         return scopes;
     }
 }

@@ -24,6 +24,46 @@ static CARequestPresence trackedRequests(id entries, BOOL currentFormat) {
     return result;
 }
 
+static void removeResolvedPermissionIDs(NSMutableArray *permissions, BOOL currentFormat,
+                                        NSString *codexHomePath, NSString *thread, NSString *turn) {
+    if (!permissions.count || !codexHomePath.length) return;
+    NSMutableArray *ids = [NSMutableArray array];
+    for (id entry in permissions) {
+        if (![entry isKindOfClass:NSString.class]) continue;
+        NSString *key = currentFormat && [entry hasPrefix:@"manual:"] ? [entry substringFromIndex:7] : entry;
+        if ([key hasPrefix:@"id:"] && key.length > 3) [ids addObject:[key substringFromIndex:3]];
+    }
+    if (!ids.count) return;
+    sqlite3 *db = NULL;
+    NSString *path = [codexHomePath stringByAppendingPathComponent:@"thread_history_1.sqlite"];
+    if (sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 100);
+        // A command can exist before approval. A live process or terminal tool status resolves that request.
+        const char *sql =
+            "SELECT item_id FROM thread_items WHERE thread_id=?1 AND turn_id=?2 "
+            "AND item_id IN (SELECT value FROM json_each(?3)) "
+            "AND item_type IN ('commandExecution','fileChange','mcpToolCall') "
+            "AND (json_extract(item_json,'$.status') IN ('completed','failed') "
+            "OR (item_type IN ('commandExecution','fileChange') AND json_extract(item_json,'$.status')='declined') "
+            "OR (item_type='commandExecution' AND json_extract(item_json,'$.status')='inProgress' "
+            "AND json_type(item_json,'$.processId')='text' AND length(json_extract(item_json,'$.processId'))>0))";
+        sqlite3_stmt *statement = NULL;
+        if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:ids options:0 error:NULL];
+            sqlite3_bind_text(statement, 1, thread.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(statement, 2, turn.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(statement, 3, json.bytes, (int)json.length, SQLITE_TRANSIENT);
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                NSString *identifier = [NSString stringWithUTF8String:(const char *)sqlite3_column_text(statement, 0)];
+                [permissions removeObject:[@"id:" stringByAppendingString:identifier]];
+                if (currentFormat) [permissions removeObject:[@"manual:id:" stringByAppendingString:identifier]];
+            }
+        }
+        sqlite3_finalize(statement);
+    }
+    sqlite3_close(db);
+}
+
 // A v1 random fallback could never identify a particular completed tool call.
 static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities, NSURL *requests, NSURL *codexHome) {
     NSMutableArray *rows = [NSMutableArray array];
@@ -41,9 +81,12 @@ static NSArray<NSDictionary *> *sessionRows(NSArray<NSDictionary *> *activities,
         if ([record isKindOfClass:NSDictionary.class] && [activity[@"turn"] length] &&
             [record[@"turn"] isEqual:activity[@"turn"]]) {
             BOOL currentFormat = [record[@"schemaVersion"] isEqual:@2];
-            CARequestPresence permission = trackedRequests(record[@"permissions"], currentFormat);
+            NSMutableArray *permissions = [record[@"permissions"] isKindOfClass:NSArray.class] ?
+                [record[@"permissions"] mutableCopy] : [NSMutableArray array];
+            removeResolvedPermissionIDs(permissions, currentFormat, codexHome.path, thread, activity[@"turn"]);
+            CARequestPresence permission = trackedRequests(permissions, currentFormat);
             if (permission == CAManualRequest || (permission == CAToolRequest &&
-                !CAApprovalTurnUsesAutoReview(codexHome.path, thread, activity[@"turn"], nil))) state = @"permission";
+                [CAApprovalTurnReviewer(codexHome.path, thread, activity[@"turn"], nil) isEqual:@"user"])) state = @"permission";
             else if (trackedRequests(record[@"questions"], currentFormat) != CANoRequest) state = @"question";
             if ([record[@"updatedAt"] isKindOfClass:NSNumber.class])
                 observed = MAX(observed, [record[@"updatedAt"] doubleValue]);

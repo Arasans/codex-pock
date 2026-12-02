@@ -13,23 +13,39 @@ static NSString *CAApprovalTurnReviewerAtPath(NSString *path, sqlite3_int64 offs
         close(fd);
         return nil;
     }
-    uint8_t bytes[64 * 1024];
-    ssize_t count = pread(fd, bytes, sizeof(bytes), (off_t)offset);
-    close(fd);
-    if (count <= 0) return nil;
-
-    NSUInteger start = 0;
-    for (NSUInteger i = 0; i < (NSUInteger)count; i++) {
-        if (bytes[i] != '\n') continue;
-        NSData *line = [NSData dataWithBytes:bytes + start length:i - start];
-        start = i + 1;
-        NSDictionary *record = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-        if (![record isKindOfClass:NSDictionary.class] || ![record[@"type"] isEqual:@"turn_context"]) continue;
-        NSDictionary *payload = [record[@"payload"] isKindOfClass:NSDictionary.class] ? record[@"payload"] : nil;
-        if (![payload[@"turn_id"] isEqual:turnID]) continue;
-        return [payload[@"approvals_reviewer"] isKindOfClass:NSString.class] ? payload[@"approvals_reviewer"] : nil;
+    // A turn may begin with several large instruction records before Codex writes its context.
+    const NSUInteger maxBytes = 8 * 1024 * 1024;
+    NSMutableData *data = [NSMutableData data];
+    uint8_t chunk[64 * 1024];
+    NSUInteger lineStart = 0;
+    BOOL matched = NO;
+    NSString *reviewer = nil;
+    while (!matched && data.length < maxBytes) {
+        NSUInteger position = data.length;
+        ssize_t count = pread(fd, chunk, MIN(sizeof(chunk), maxBytes - position), offset + position);
+        if (count <= 0) break;
+        [data appendBytes:chunk length:(NSUInteger)count];
+        const uint8_t *bytes = data.bytes;
+        while (position < data.length) {
+            const uint8_t *newline = memchr(bytes + position, '\n', data.length - position);
+            if (!newline) break;
+            NSUInteger length = (NSUInteger)(newline - (bytes + lineStart));
+            const uint8_t *line = bytes + lineStart;
+            position = lineStart + length + 1;
+            lineStart = position;
+            if (!memmem(line, length, "\"turn_context\"", sizeof("\"turn_context\"") - 1)) continue;
+            NSData *json = [NSData dataWithBytes:line length:length];
+            id record = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+            if (![record isKindOfClass:NSDictionary.class] || ![record[@"type"] isEqual:@"turn_context"]) continue;
+            id payload = record[@"payload"];
+            if (![payload isKindOfClass:NSDictionary.class] || ![payload[@"turn_id"] isEqual:turnID]) continue;
+            reviewer = [payload[@"approvals_reviewer"] isKindOfClass:NSString.class] ? payload[@"approvals_reviewer"] : nil;
+            matched = YES;
+            break;
+        }
     }
-    return nil;
+    close(fd);
+    return reviewer;
 }
 
 static NSString *CAApprovalRolloutPath(NSString *codexHomePath, NSString *threadID) {
@@ -56,18 +72,18 @@ static NSString *CAApprovalRolloutPath(NSString *codexHomePath, NSString *thread
     return path;
 }
 
-static BOOL CAApprovalTurnUsesAutoReview(NSString *codexHomePath,
-                                         NSString *threadID,
-                                         NSString *turnID,
-                                         NSString *transcriptPath) {
+static NSString *CAApprovalTurnReviewer(NSString *codexHomePath,
+                                       NSString *threadID,
+                                       NSString *turnID,
+                                       NSString *transcriptPath) {
     if (codexHomePath.length == 0 || threadID.length == 0 || turnID.length == 0 ||
-        ![codexHomePath isAbsolutePath]) return NO;
+        ![codexHomePath isAbsolutePath]) return nil;
     NSString *historyPath = [codexHomePath stringByAppendingPathComponent:@"thread_history_1.sqlite"];
     sqlite3 *database = NULL;
     if (sqlite3_open_v2(historyPath.fileSystemRepresentation, &database,
                         SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
         if (database) sqlite3_close(database);
-        return NO;
+        return nil;
     }
     sqlite3_busy_timeout(database, 100);
     sqlite3_stmt *statement = NULL;
@@ -81,12 +97,11 @@ static BOOL CAApprovalTurnUsesAutoReview(NSString *codexHomePath,
     }
     if (statement) sqlite3_finalize(statement);
     sqlite3_close(database);
-    if (offset < 0) return NO;
+    if (offset < 0) return nil;
 
     NSString *reviewer = CAApprovalTurnReviewerAtPath(transcriptPath, offset, turnID);
-    if (reviewer) return [reviewer isEqual:@"auto_review"];
+    if (reviewer) return reviewer;
     NSString *rolloutPath = CAApprovalRolloutPath(codexHomePath, threadID);
-    if ([rolloutPath isEqualToString:transcriptPath]) return NO;
-    reviewer = CAApprovalTurnReviewerAtPath(rolloutPath, offset, turnID);
-    return [reviewer isEqual:@"auto_review"];
+    if ([rolloutPath isEqualToString:transcriptPath]) return nil;
+    return CAApprovalTurnReviewerAtPath(rolloutPath, offset, turnID);
 }

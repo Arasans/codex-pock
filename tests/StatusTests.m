@@ -52,8 +52,9 @@ int main(void) {
         permission[@"permissions"] = @[@"id:call-a"];
         writeMarker();
         apply(@[a, b], @"ready");
-        assert([state isEqual:@"permission"]); // A legacy request with an exact call ID is still actionable.
+        assert([state isEqual:@"question"]); // A request without reviewer evidence cannot label another chat.
         permission[@"schemaVersion"] = @2;
+        permission[@"permissions"] = @[@"manual:id:call-a"];
         writeMarker();
         apply(@[a, b], @"ready");
         assert([state isEqual:@"permission"] && [source.targetThread isEqual:threadA] && source.attentionCount == 1);
@@ -192,6 +193,44 @@ int main(void) {
         apply(readActivities(), @"idle");
         assert(source.sessionCount == 0 && [state isEqual:@"idle"]);
         sqlite3_close(database);
+        // A migrated installation keeps its old JSON snapshot, even as new reads commit to SQLite's WAL.
+        writeSidebar(@[threadA], NO);
+        sqlite3 *settings = NULL;
+        NSURL *settingsURL = [codexHome URLByAppendingPathComponent:@".codex-global-state.sqlite"];
+        assert(sqlite3_open(settingsURL.fileSystemRepresentation, &settings) == SQLITE_OK);
+        ExecuteSQL(settings, @"PRAGMA journal_mode=WAL");
+        ExecuteSQL(settings, @"PRAGMA wal_autocheckpoint=0");
+        ExecuteSQL(settings, @"CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))");
+        NSArray *(^states)(void) = ^{ return [readActivities() valueForKey:@"state"]; };
+        assert([states() isEqual:@[]]); // Missing setting in a new store beats a stale JSON file.
+        void (^saveUnread)(NSArray *) = ^(NSArray *ids) {
+            NSDictionary *setting = @{@"version":@1, @"unreadByIdentity":@{identity:@{hostKey:ids}}};
+            NSData *json = [NSJSONSerialization dataWithJSONObject:setting options:0 error:NULL];
+            sqlite3_stmt *statement = NULL;
+            assert(sqlite3_prepare_v2(settings, "INSERT OR REPLACE INTO settings VALUES('global','electron-thread-read-state-v1',?1)", -1, &statement, NULL) == SQLITE_OK);
+            sqlite3_bind_text(statement, 1, json.bytes, (int)json.length, SQLITE_TRANSIENT);
+            assert(sqlite3_step(statement) == SQLITE_DONE);
+            sqlite3_finalize(statement);
+        };
+        writeSidebar(@[], NO);
+        assert(sqlite3_open(activeURL.fileSystemRepresentation, &database) == SQLITE_OK);
+        ExecuteSQL(database, [NSString stringWithFormat:@"INSERT INTO active_chat_turns(thread_id,observed_at_ms) VALUES('%@',%lld)", threadA, (long long)(NSDate.date.timeIntervalSince1970 * 1000)]);
+        assert(([states() isEqual:@[@"working"]]));
+        saveUnread(@[threadA]);
+        assert(([states() isEqual:@[@"working"]]));
+        ExecuteSQL(database, @"DELETE FROM active_chat_turns");
+        sqlite3_close(database);
+        assert(([states() isEqual:@[@"ready"]]));
+        assert([readActivities().firstObject[@"thread"] isEqual:threadA]);
+        assert(([states() isEqual:@[@"ready"]])); // Keep the completed chat on subsequent polls until read.
+        saveUnread(@[]);
+        assert([states() isEqual:@[]]);
+        saveUnread(@[threadA]);
+        assert(([states() isEqual:@[@"ready"]])); // Mark as unread re-adds it.
+        writeSidebar(@[threadA], NO);
+        ExecuteSQL(settings, @"UPDATE settings SET value='invalid JSON'");
+        assert(readActivities() == nil); // A failed read must never reintroduce stale JSON.
+        sqlite3_close(settings);
         assert([NSFileManager.defaultManager removeItemAtURL:codexHome error:NULL]);
         puts("OK: active turn and forms, mark unread/read, archive exclusion, live precedence and stale approval reconciliation");
     }

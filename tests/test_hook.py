@@ -178,6 +178,14 @@ class HookSmoke(unittest.TestCase):
                             tool_use_id="permission-call", tool_input={"permissions": {"network": True}})
         self.assertEqual(self.state()["permissions"], [])
 
+    def test_large_turn_preamble_still_routes_automatic_approval(self):
+        transcript = self.reviewer_fixture()
+        padding = json.dumps({"type": "response_item", "padding": "x" * 220000}) + "\n"
+        transcript.write_bytes(padding.encode() + transcript.read_bytes())
+        self.reviewer_event("PermissionRequest", transcript, tool_name="Bash",
+                            tool_input={"command": "test"})
+        self.assertEqual(self.state()["permissions"], [])
+
     def test_request_permissions_pretool_does_not_mark_auto_review(self):
         transcript = self.reviewer_fixture(reviewer="auto_review")
         self.reviewer_event("PreToolUse", transcript, tool_name="request_permissions",

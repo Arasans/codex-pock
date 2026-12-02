@@ -200,7 +200,7 @@ static void UpdateState(NSDictionary *input) {
     } else if ([event isEqualToString:@"PermissionRequest"]) {
         if (![toolName isEqualToString:@"request_permissions"] &&
             (!CAToolUsesTurnReviewer(toolName) ||
-             !CAApprovalTurnUsesAutoReview(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])))) {
+             ![CAApprovalTurnReviewer(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])) isEqual:@"auto_review"])) {
             NSString *key = RequestKey(input, toolName);
             if (!CAToolUsesTurnReviewer(toolName) && key) key = [@"manual:" stringByAppendingString:key];
             AddRequest(permissions, key);
@@ -209,7 +209,7 @@ static void UpdateState(NSDictionary *input) {
         if ([toolName isEqualToString:@"request_user_input"]) {
             AddRequest(questions, RequestKey(input, toolName));
         } else if ([toolName isEqualToString:@"request_permissions"] &&
-                   !CAApprovalTurnUsesAutoReview(codexHome, threadID, turnID, StringValue(input[@"transcript_path"]))) {
+                   ![CAApprovalTurnReviewer(codexHome, threadID, turnID, StringValue(input[@"transcript_path"])) isEqual:@"auto_review"]) {
             AddRequest(permissions, RequestKey(input, toolName));
         }
     } else if ([event isEqualToString:@"PostToolUse"]) {

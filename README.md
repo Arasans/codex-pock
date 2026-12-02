@@ -49,7 +49,7 @@ Codex Pock runs inside Pock. Codex invokes **CodexPockHook** for selected lifecy
 
 For **Auto-review**, the widget looks up the automatic reviewer’s own turn in the local index. Its latest turn must still be running and must belong to the displayed chat’s current turn. Once the reviewer finishes, the next poll restores the chat’s current status. A review can start and finish between polls. Choose **1 second** to see more short reviews.
 
-Choosing **Mark as unread** in Codex updates the sidebar’s saved unread list. At the next poll an inactive chat appears as **Ready**, even if it is old or has no turns. **Mark as read** removes the chat from that list and from the widget. Active work or a pending response stays visible until the turn ends.
+When a background chat finishes and Codex marks it unread, the next status check shows **Ready**. It stays in the list until Codex records it as read. Choosing **Mark as unread** updates the same sidebar list. At the next poll an inactive chat appears as **Ready**, even if it is old or has no turns. **Mark as read** removes the chat from that list and from the widget. Active work or a pending response stays visible until the turn ends.
 
 ## Architecture
 
@@ -62,7 +62,7 @@ flowchart LR
     A[(codex.db, read only)] -->|active presence and titles| S
     T[(thread_history_1.sqlite, read only)] -->|exact turn, question and reviewer lifecycle| S
     D[(state_5.sqlite, read only)] -->|reviewer identity, archive state and transcript location| S
-    U[Desktop sidebar unread list] -->|current identity and local host| S
+    U[(Desktop global settings, read only)] -->|current identity and local host| S
     X[Bounded current-turn transcript read] -->|reviewer routing| S
     S --> W
     W -->|tap selected chat| N[NSWorkspace chat deep link]
@@ -77,11 +77,11 @@ Pock hosts the widget. Codex starts the hook for each matching event. All status
 
 Swipe **left** for the next chat and **right** for the previous one. The counter shows your position, such as **1/2**. An **!1** badge means one *other* chat needs an answer or your approval. Automatic reviews do not count toward this badge. Tap to open the displayed chat. The title is shown even when there is only one chat. The widget looks up the title by the same thread ID it opens on tap. A missing title appears as **Codex**.
 
-Every detected active local chat stays in the list, along with all unread, unarchived top-level chats in the local catalog. There is no age or count limit on unread chats. For **Ready**, the widget reads the desktop sidebar’s `electron-thread-read-state-v1` list from `.codex-global-state.json`, scopes it to the local host and account, and matches those IDs to available chats. Historical server read receipts may still contain entries the sidebar no longer shows. If there is only one chat, the widget omits the counter. If there are no active or unread chats, it shows **No unread** and tapping starts a new chat.
+Every detected active local chat stays in the list, along with all unread, unarchived top-level chats in the local catalog. There is no age or count limit on unread chats. For **Ready**, the widget reads the desktop sidebar’s `electron-thread-read-state-v1` list from the global settings row in `.codex-global-state.sqlite`, scopes it to the local host and account, and matches those IDs to available chats. Older desktop installations that have no SQLite settings store use `.codex-global-state.json`. Historical server read receipts may still contain entries the sidebar no longer shows. If there is only one chat, the widget omits the counter. If there are no active or unread chats, it shows **No unread** and tapping starts a new chat.
 
 Swiping keeps your selection while that chat remains in the list. Both directions wrap around. When the selected chat leaves the list, the widget prioritizes permission requests, then questions, automatic reviews, ongoing work, and unread chats. Within a priority it prefers the most recently observed activity.
 
-A human-routed request shows **Needs approval** until the matching tool result or turn end. If reviewer metadata is unavailable, the widget uses the hook’s request signal. Hooks do not report the exact moment a person approves or denies a request. [Codex auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+A human-routed request shows **Needs approval** on its own chat. For tools that support automatic review, the widget waits for the current turn to identify the reviewer. It can find that setting after large instruction records. A request with a matching tool ID clears as soon as the local index shows the command is running with a process ID or the tool has finished. Other requests clear on the matching tool result or at turn end. [Codex auto-review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
 ## Compatibility and privacy
 
@@ -99,7 +99,7 @@ Status detection depends on Codex’s local storage format, readable reviewer me
 | The button doesn’t appear | Make sure Pock is running and showing its Touch Bar. Open **Customize Pock…** and look for **Codex Status**. |
 | The button stays on **Unknown** | Start a local Codex turn and wait a few seconds. If the issue began after an app update, include the Codex and Pock versions in a [GitHub issue](https://github.com/Arasans/codex-pock/issues). |
 | A permission request doesn’t appear | Check **Codex → Settings → Hooks** for untrusted or disabled **CodexPockHook** entries. Start a fresh chat after trusting them. |
-| **Needs approval** stays visible after review | Hooks do not expose the exact decision event. The marker clears when its matching tool result or the turn-end event arrives. |
+| **Needs approval** stays visible after review | The decision can precede the recorded tool result. The widget checks the same chat, turn, and tool ID for execution or completion. Requests without a tool ID clear on a matching hook result or turn end. |
 | A chat title is missing | Codex may not have a readable local title yet. The widget uses **Codex** as the fallback title. |
 | Tapping opens a new chat | The widget falls back to the new-chat composer when there’s no active chat target or the chat link can’t be opened. |
 
@@ -119,6 +119,8 @@ xcrun clang -fobjc-arc -framework AppKit -lsqlite3 tests/StatusTests.m CAActivit
 ./build/status-tests
 xcrun clang -fobjc-arc -framework AppKit -lsqlite3 tests/ReviewStatusTests.m -o build/review-tests
 ./build/review-tests
+xcrun clang -fobjc-arc -framework AppKit -lsqlite3 tests/ApprovalStatusTests.m CAActivityStore.m CAPreferences.m -o build/approval-tests
+./build/approval-tests
 xcrun clang -fobjc-arc -framework AppKit tests/PreferencesTests.m CAPreferences.m -o build/preferences-tests
 ./build/preferences-tests
 xcrun clang -fobjc-arc -framework Foundation tests/SwipeGestureTests.m -o build/swipe-tests
